@@ -1,5 +1,8 @@
 #include "lcd.h"
 
+#if defined(AS5600_UART_BRIDGE)
+#include "as5600_link.h"
+#endif
 #include "docs_qr.h"
 #include "door.h"
 #include "store.h"
@@ -7,6 +10,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <esp_task_wdt.h>
 
 namespace {
@@ -111,14 +115,201 @@ void drawAmpStrip(Arduino_GFX* g, int y, float amps, uint16_t textc,
   }
   g->fillCircle(px, py, 2, accent);
 }
+
+void drawShaftDial(Arduino_GFX* g, int cx, int cy, int r, uint16_t raw, bool ok,
+                   uint16_t panel, uint16_t line, uint16_t dim, uint16_t accent,
+                   uint16_t fault) {
+  g->fillCircle(cx, cy, r, panel);
+  g->drawCircle(cx, cy, r, line);
+  g->drawCircle(cx, cy, r - 1, rgb(g, 28, 33, 40));
+
+  for (int i = 0; i < 4; ++i) {
+    const float a = static_cast<float>(i) * 1.5707963f - 1.5707963f;
+    const int x0 = cx + static_cast<int>((r - 5) * cosf(a));
+    const int y0 = cy + static_cast<int>((r - 5) * sinf(a));
+    const int x1 = cx + static_cast<int>(r * cosf(a));
+    const int y1 = cy + static_cast<int>(r * sinf(a));
+    g->drawLine(x0, y0, x1, y1, dim);
+  }
+
+  const float needle_a =
+      static_cast<float>(raw) * (6.2831853f / 4096.0f) - 1.5707963f;
+  const uint16_t needle = ok ? accent : fault;
+  const int nx = cx + static_cast<int>((r - 6) * cosf(needle_a));
+  const int ny = cy + static_cast<int>((r - 6) * sinf(needle_a));
+  g->drawLine(cx, cy, nx, ny, needle);
+  const int dot_x = cx + static_cast<int>((r - 2) * cosf(needle_a));
+  const int dot_y = cy + static_cast<int>((r - 2) * sinf(needle_a));
+  g->fillCircle(dot_x, dot_y, 2, needle);
+  g->fillCircle(cx, cy, 2, dim);
+}
+
+#if defined(AS5600_UART_BRIDGE)
+void drawPingGraph(Arduino_GFX* g, int y, uint16_t textc, uint16_t dim,
+                   uint16_t accent, uint16_t fault, uint16_t panel,
+                   uint16_t line) {
+  text(g, 6, y + 6, textc, "RTT");
+  text(g, 6, y + 15, dim, "0-100 ms");
+  const int gx0 = 56;
+  const int gx1 = 314;
+  const int gy0 = y;
+  const int gy1 = y + 28;
+  g->fillRect(gx0, gy0, gx1 - gx0, gy1 - gy0, panel);
+  g->drawRect(gx0, gy0, gx1 - gx0, gy1 - gy0, line);
+  g->drawFastHLine(gx0 + 1, gy1 - 2, gx1 - gx0 - 2, rgb(g, 43, 51, 60));
+  const uint8_t n = app.bridgeStreamHistCount();
+  if (n < 2) {
+    return;
+  }
+  constexpr int kRttMaxMs = 100;
+  const int span = gx1 - gx0 - 3;
+  int px = -1;
+  int py = 0;
+  for (uint8_t i = 0; i < n; ++i) {
+    int ms =
+        static_cast<int>(app.bridgeStreamHist()[app.bridgeStreamHistChronoIndex(i)]);
+    if (ms < 0) {
+      ms = 0;
+    }
+    if (ms > kRttMaxMs) {
+      ms = kRttMaxMs;
+    }
+    const int x = gx0 + 1 + (kHistLen - n + i) * span / (kHistLen - 1);
+    const int yy = gy1 - 2 - ms * (gy1 - gy0 - 4) / kRttMaxMs;
+    const uint16_t col =
+        app.bridgeStreamHist()[app.bridgeStreamHistChronoIndex(i)] >=
+                as5600_link::kCmdTimeoutMs
+            ? fault
+            : accent;
+    if (px >= 0) {
+      g->drawLine(px, py, x, yy, col);
+    }
+    px = x;
+    py = yy;
+  }
+  g->fillCircle(px, py, 2,
+                app.bridgeStreamHist()[app.bridgeStreamHistChronoIndex(n - 1)] >=
+                        as5600_link::kCmdTimeoutMs
+                    ? fault
+                    : accent);
+}
+
+void drawSnapGraph(Arduino_GFX* g, int y, uint16_t textc, uint16_t dim,
+                   uint16_t accent, uint16_t fault, uint16_t panel,
+                   uint16_t line, uint16_t warn) {
+  text(g, 6, y + 6, textc, "MAG");
+  text(g, 6, y + 15, dim, "0-500");
+  const int gx0 = 56;
+  const int gx1 = 314;
+  const int gy0 = y;
+  const int gy1 = y + 28;
+  g->fillRect(gx0, gy0, gx1 - gx0, gy1 - gy0, panel);
+  g->drawRect(gx0, gy0, gx1 - gx0, gy1 - gy0, line);
+  g->drawFastHLine(gx0 + 1, gy1 - 2, gx1 - gx0 - 2, rgb(g, 43, 51, 60));
+  const uint8_t n = app.bridgeStreamHistCount();
+  if (n < 2) {
+    return;
+  }
+  constexpr int kMagMax = 500;
+  const int span = gx1 - gx0 - 3;
+  int px = -1;
+  int py = 0;
+  for (uint8_t i = 0; i < n; ++i) {
+    const uint8_t idx = app.bridgeStreamHistChronoIndex(i);
+    int mag = static_cast<int>(app.bridgeStreamHist()[idx]);
+    if (mag < 0) {
+      mag = 0;
+    }
+    if (mag > kMagMax) {
+      mag = kMagMax;
+    }
+    const uint8_t status = app.bridgeStreamSnapStatus(i);
+    uint16_t col = accent;
+    if (status >= 0xFD) {
+      col = fault;
+    } else if (!as5600_link::magnetStatusOk(status)) {
+      col = warn;
+    }
+    const int x = gx0 + 1 + (kHistLen - n + i) * span / (kHistLen - 1);
+    const int yy = gy1 - 2 - mag * (gy1 - gy0 - 4) / kMagMax;
+    if (px >= 0) {
+      g->drawLine(px, py, x, yy, col);
+    }
+    px = x;
+    py = yy;
+  }
+  const uint8_t last_status = app.bridgeStreamSnapStatus(n - 1);
+  uint16_t dot = accent;
+  if (last_status >= 0xFD) {
+    dot = fault;
+  } else if (!as5600_link::magnetStatusOk(last_status)) {
+    dot = warn;
+  }
+  g->fillCircle(px, py, 2, dot);
+}
+
+void drawDeltaGraph(Arduino_GFX* g, int y, uint16_t textc, uint16_t dim,
+                    uint16_t accent, uint16_t fault, uint16_t panel,
+                    uint16_t line, uint16_t warn) {
+  text(g, 6, y + 6, textc, "DELTA");
+  text(g, 6, y + 15, dim, "0-16 cnt");
+  const int gx0 = 56;
+  const int gx1 = 314;
+  const int gy0 = y;
+  const int gy1 = y + 28;
+  g->fillRect(gx0, gy0, gx1 - gx0, gy1 - gy0, panel);
+  g->drawRect(gx0, gy0, gx1 - gx0, gy1 - gy0, line);
+  g->drawFastHLine(gx0 + 1, gy1 - 2, gx1 - gx0 - 2, rgb(g, 43, 51, 60));
+  const uint8_t n = app.bridgeStreamHistCount();
+  if (n < 2) {
+    return;
+  }
+  constexpr int kDeltaMaxCnt = 16;
+  const int span = gx1 - gx0 - 3;
+  int px = -1;
+  int py = 0;
+  for (uint8_t i = 0; i < n; ++i) {
+    const uint8_t idx = app.bridgeStreamHistChronoIndex(i);
+    int delta = static_cast<int>(app.bridgeStreamHist()[idx]);
+    if (delta < 0) {
+      delta = 0;
+    }
+    if (delta > kDeltaMaxCnt) {
+      delta = kDeltaMaxCnt;
+    }
+    uint16_t col = delta > 8 ? warn : accent;
+    const int x = gx0 + 1 + (kHistLen - n + i) * span / (kHistLen - 1);
+    const int yy = gy1 - 2 - delta * (gy1 - gy0 - 4) / kDeltaMaxCnt;
+    if (px >= 0) {
+      g->drawLine(px, py, x, yy, col);
+    }
+    px = x;
+    py = yy;
+  }
+  const uint8_t last_idx = app.bridgeStreamHistChronoIndex(n - 1);
+  const int last_delta = static_cast<int>(app.bridgeStreamHist()[last_idx]);
+  g->fillCircle(px, py, 2, last_delta > 8 ? warn : accent);
+}
+#endif
 }  // namespace
 
 void lcdBegin(Arduino_GFX* canvas) {
   pinMode(kPanelPowerPin, OUTPUT);
   digitalWrite(kPanelPowerPin, HIGH);
   pinMode(kBacklightPin, OUTPUT);
-  digitalWrite(kBacklightPin, HIGH);
+  digitalWrite(kBacklightPin, LOW);
   (void)canvas;
+}
+
+void lcdDrawBoot(Arduino_GFX* g, const char* status, const char* detail) {
+  g->fillScreen(rgb(g, 10, 12, 15));
+  g->setFont(nullptr);
+  g->setTextWrap(false);
+  text2(g, 12, 18, rgb(g, 230, 235, 240), "Private Reserve");
+  g->drawFastHLine(12, 48, 296, rgb(g, 43, 51, 60));
+  text(g, 12, 68, rgb(g, 121, 185, 255), status);
+  text(g, 12, 90, rgb(g, 170, 180, 190), detail);
+  text(g, 12, 146, rgb(g, 110, 120, 130), "Starting controller...");
 }
 
 void lcdDraw(Arduino_GFX* g) {
@@ -163,11 +354,22 @@ void lcdDraw(Arduino_GFX* g) {
     const uint16_t hc = clsColor(g, v.hero_cls, textc, ok, move, fault);
     text2(g, 6, y, hc, v.hero_big);
     text(g, 6, y + 18, dim, v.hero_sub);
-    if (v.hero_right[0]) {
-      text(g, 210, y + 4, textc, v.hero_right);
-    }
-    if (v.hero_right2[0]) {
-      text(g, 210, y + 16, faint, v.hero_right2);
+    if (v.show_shaft_dial) {
+      drawShaftDial(g, 292, 30, 24, v.shaft_dial_raw, v.shaft_dial_ok, panel,
+                    line, dim, accent, fault);
+      if (v.hero_right[0]) {
+        text(g, 218, y + 4, v.shaft_dial_ok ? textc : dim, v.hero_right);
+      }
+      if (v.hero_right2[0]) {
+        text(g, 218, y + 16, faint, v.hero_right2);
+      }
+    } else {
+      if (v.hero_right[0]) {
+        text(g, 210, y + 4, textc, v.hero_right);
+      }
+      if (v.hero_right2[0]) {
+        text(g, 210, y + 16, faint, v.hero_right2);
+      }
     }
     if (v.show_amps) {
       char a[16];
@@ -231,6 +433,19 @@ void lcdDraw(Arduino_GFX* g) {
       }
     }
     y += 40;
+  }
+
+  if (v.bridge_graph) {
+#if defined(AS5600_UART_BRIDGE)
+    if (v.bridge_graph == 1) {
+      drawPingGraph(g, y, textc, dim, accent, fault, panel, line);
+    } else if (v.bridge_graph == 2) {
+      drawSnapGraph(g, y, textc, dim, accent, fault, panel, line, move);
+    } else if (v.bridge_graph == 3) {
+      drawDeltaGraph(g, y, textc, dim, accent, fault, panel, line, move);
+    }
+#endif
+    y += 32;
   }
 
   if (v.show_qr) {

@@ -1,0 +1,191 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="1180" viewBox="0 0 1800 1180" version="1.1" role="img" aria-labelledby="title desc">
+<title id="title">Encoder bridge — XIAO AS5600 UART</title>
+<desc id="desc">Service schematic for the Private Reserve encoder bridge Perma-Proto. Seeeduino XIAO SAMD21, local AS5600 I²C, UART field cable to Board A T9/T10.</desc>
+<defs><style>.wire{fill:none;stroke:#222;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}.v5{fill:none;stroke:#b42318;stroke-width:4;stroke-linecap:round;stroke-linejoin:round}.v33{fill:none;stroke:#dc6803;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}.gnd{fill:none;stroke:#101828;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}.uart{fill:none;stroke:#175cd3;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}.i2c{fill:none;stroke:#7f56d9;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}.box{fill:#fff;stroke:#344054;stroke-width:2}.part{fill:#f9fafb;stroke:#344054;stroke-width:2}.onboard{fill:#fff;stroke:#344054;stroke-width:2.4}.termbox{fill:#fff;stroke:#344054;stroke-width:2}.warn{fill:#fffaeb;stroke:#dc6803;stroke-width:2}.errbox{fill:#fef3f2;stroke:#d92d20;stroke-width:2;stroke-dasharray:6 4}.errpart{fill:#fef3f2;stroke:#d92d20;stroke-width:2.4}.title{font:700 26px sans-serif;fill:#101828}.section{font:700 16px sans-serif;fill:#101828}.label{font:600 15px sans-serif;fill:#101828}.errlabel{font:600 14px sans-serif;fill:#d92d20}.text{font:14px sans-serif;fill:#344054}.small{font:12px sans-serif;fill:#475467}.pin{font:12px monospace;fill:#344054}.v5text{font:700 13px sans-serif;fill:#b42318}.v33text{font:700 13px sans-serif;fill:#dc6803}.gndtext{font:700 13px sans-serif;fill:#101828}.uarttext{font:700 12px sans-serif;fill:#175cd3}.i2ctext{font:700 12px sans-serif;fill:#6941c6}</style><marker id="usbArrow" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 Z" fill="#667085"/></marker></defs>
+<rect width="1800" height="1180" fill="#fff"/>
+<text x="40" y="40" class="title">Encoder bridge — XIAO + AS5600</text>
+<text x="40" y="64" class="text">Private Reserve · as-built Adafruit Perma-Proto 1/2 · Seeeduino XIAO SAMD21 · Rev 2026-09-07</text>
+<rect x="40" y="78" width="1720" height="68" rx="5" class="warn"/>
+<text x="56" y="102" class="label">Bench assembly beside the motor shaft. Earth domain · 3.3 V logic only.</text>
+<text x="56" y="124" class="text">Field cable reuses Board A T9/T10 (GPIO44 RX / GPIO43 TX). Do not apply 5 V to UART or I²C pins.</text>
+<rect x="40" y="162" width="1180" height="960" rx="8" class="onboard"/>
+<text x="56" y="186" class="section">ENCODER BRIDGE · on-board</text>
+<text x="280" y="186" class="small">USB-C faces operator · XIAO straddles center gap cols E–F rows 1–7 · photos in docs/Encoder_Bridge/</text>
+<rect x="56" y="440" width="248" height="362" rx="5" class="termbox"/>
+<text x="68" y="462" class="label">J1–J4 · Field cable</text>
+<text x="68" y="480" class="small">left edge · 2× 2-pin blocks · Board A field cable</text>
+<rect x="66" y="478" width="228" height="58" rx="3" fill="#eef4ff" stroke="#175cd3" stroke-width="1.8"/>
+<circle cx="84" cy="507" r="7" fill="#175cd3"/>
+<circle cx="84" cy="507" r="3" fill="#fff" stroke="#175cd3" stroke-width="1"/>
+<text x="102" y="492" class="pin">J1</text>
+<text x="102" y="506" class="text">+5V</text>
+<text x="102" y="522" class="small">T15 field → D1 → VBUS</text>
+<circle cx="304" cy="507" r="4.5" fill="#b42318"/>
+<rect x="66" y="554" width="228" height="58" rx="3" fill="#eef4ff" stroke="#175cd3" stroke-width="1.8"/>
+<circle cx="84" cy="583" r="7" fill="#175cd3"/>
+<circle cx="84" cy="583" r="3" fill="#fff" stroke="#175cd3" stroke-width="1"/>
+<text x="102" y="568" class="pin">J2</text>
+<text x="102" y="582" class="text">GND</text>
+<text x="102" y="598" class="small">T14 · GND lead origin</text>
+<circle cx="304" cy="583" r="4.5" fill="#101828"/>
+<rect x="66" y="630" width="228" height="58" rx="3" fill="#eef4ff" stroke="#175cd3" stroke-width="1.8"/>
+<circle cx="84" cy="659" r="7" fill="#175cd3"/>
+<circle cx="84" cy="659" r="3" fill="#fff" stroke="#175cd3" stroke-width="1"/>
+<text x="102" y="644" class="pin">J3</text>
+<text x="102" y="658" class="text">UART RX</text>
+<text x="102" y="674" class="small">T9 / GPIO44 ← D6 TX</text>
+<circle cx="304" cy="659" r="4.5" fill="#175cd3"/>
+<rect x="66" y="706" width="228" height="58" rx="3" fill="#eef4ff" stroke="#175cd3" stroke-width="1.8"/>
+<circle cx="84" cy="735" r="7" fill="#175cd3"/>
+<circle cx="84" cy="735" r="3" fill="#fff" stroke="#175cd3" stroke-width="1"/>
+<text x="102" y="720" class="pin">J4</text>
+<text x="102" y="734" class="text">UART TX</text>
+<text x="102" y="750" class="small">T10 / GPIO43 → D7 RX</text>
+<circle cx="304" cy="735" r="4.5" fill="#175cd3"/>
+<rect x="900" y="440" width="248" height="362" rx="5" class="termbox"/>
+<text x="912" y="462" class="label">J5–J8 · AS5600</text>
+<text x="912" y="480" class="small">right edge · 2× 2-pin blocks · short local harness</text>
+<rect x="910" y="478" width="228" height="58" rx="3" fill="#eef4ff" stroke="#175cd3" stroke-width="1.8"/>
+<circle cx="928" cy="507" r="7" fill="#175cd3"/>
+<circle cx="928" cy="507" r="3" fill="#fff" stroke="#175cd3" stroke-width="1"/>
+<text x="946" y="492" class="pin">J5</text>
+<text x="946" y="506" class="text">+3V3</text>
+<text x="946" y="522" class="small">XIAO pin 12 · module VCC</text>
+<circle cx="900" cy="507" r="4.5" fill="#dc6803"/>
+<rect x="910" y="554" width="228" height="58" rx="3" fill="#eef4ff" stroke="#175cd3" stroke-width="1.8"/>
+<circle cx="928" cy="583" r="7" fill="#175cd3"/>
+<circle cx="928" cy="583" r="3" fill="#fff" stroke="#175cd3" stroke-width="1"/>
+<text x="946" y="568" class="pin">J6</text>
+<text x="946" y="582" class="text">GND</text>
+<text x="946" y="598" class="small">GND lead · AS5600 return</text>
+<circle cx="900" cy="583" r="4.5" fill="#101828"/>
+<rect x="910" y="630" width="228" height="58" rx="3" fill="#eef4ff" stroke="#175cd3" stroke-width="1.8"/>
+<circle cx="928" cy="659" r="7" fill="#175cd3"/>
+<circle cx="928" cy="659" r="3" fill="#fff" stroke="#175cd3" stroke-width="1"/>
+<text x="946" y="644" class="pin">J7</text>
+<text x="946" y="658" class="text">SDA</text>
+<text x="946" y="674" class="small">XIAO D4 · pin 5</text>
+<circle cx="900" cy="659" r="4.5" fill="#7f56d9"/>
+<rect x="910" y="706" width="228" height="58" rx="3" fill="#eef4ff" stroke="#175cd3" stroke-width="1.8"/>
+<circle cx="928" cy="735" r="7" fill="#175cd3"/>
+<circle cx="928" cy="735" r="3" fill="#fff" stroke="#175cd3" stroke-width="1"/>
+<text x="946" y="720" class="pin">J8</text>
+<text x="946" y="734" class="text">SCL</text>
+<text x="946" y="750" class="small">XIAO D5 · pin 6</text>
+<circle cx="900" cy="735" r="4.5" fill="#7f56d9"/>
+<rect x="420" y="400" width="340" height="360" rx="6" class="part"/>
+<text x="434" y="424" class="label">U1  Seeeduino XIAO SAMD21</text>
+<text x="434" y="442" class="small">cols E (left) · F (right) · rows 1–7 · pinout per Seeed front diagram</text>
+<text x="434" y="458" class="small">USB-C · proto row 1 · shown at top edge</text>
+<text x="438" y="478" class="pin">1  D0</text>
+<text x="438" y="492" class="small">proto · see photo</text>
+<circle cx="430" cy="476" r="4" fill="#222"/>
+<text x="438" y="516" class="pin">2  D1</text>
+<text x="438" y="530" class="small">proto · see photo</text>
+<circle cx="430" cy="514" r="4" fill="#222"/>
+<text x="438" y="554" class="pin">3  D2</text>
+<text x="438" y="568" class="small">→ TB4 proto route</text>
+<circle cx="430" cy="552" r="4" fill="#222"/>
+<text x="438" y="592" class="pin">4  D3</text>
+<text x="438" y="606" class="small">→ TB3 proto route</text>
+<circle cx="430" cy="590" r="4" fill="#222"/>
+<text x="438" y="630" class="pin">5  D4 / SDA</text>
+<text x="438" y="644" class="small">I²C → AS5600</text>
+<circle cx="430" cy="628" r="4" fill="#7f56d9"/>
+<text x="438" y="668" class="pin">6  D5 / SCL</text>
+<text x="438" y="682" class="small">I²C → AS5600</text>
+<circle cx="430" cy="666" r="4" fill="#7f56d9"/>
+<text x="438" y="706" class="pin">7  D6 / TX</text>
+<text x="438" y="720" class="small">UART stream out</text>
+<circle cx="430" cy="704" r="4" fill="#175cd3"/>
+<text x="742" y="478" class="pin" text-anchor="end">14  VBUS</text>
+<text x="742" y="492" class="small" text-anchor="end">+5V in ← J1 via D1</text>
+<circle cx="750" cy="476" r="4" fill="#b42318"/>
+<text x="742" y="516" class="pin" text-anchor="end">13  GND</text>
+<text x="742" y="530" class="small" text-anchor="end">GND</text>
+<circle cx="750" cy="514" r="4" fill="#101828"/>
+<text x="742" y="554" class="pin" text-anchor="end">12  3V3</text>
+<text x="742" y="568" class="small" text-anchor="end">+3V3 out</text>
+<circle cx="750" cy="552" r="4" fill="#dc6803"/>
+<text x="742" y="592" class="pin" text-anchor="end">11  D10</text>
+<text x="742" y="606" class="small" text-anchor="end">NC</text>
+<circle cx="750" cy="590" r="4" fill="#222"/>
+<text x="742" y="630" class="pin" text-anchor="end">10  D9</text>
+<text x="742" y="644" class="small" text-anchor="end">NC</text>
+<circle cx="750" cy="628" r="4" fill="#222"/>
+<text x="742" y="668" class="pin" text-anchor="end">9  D8</text>
+<text x="742" y="682" class="small" text-anchor="end">proto route → TB3</text>
+<circle cx="750" cy="666" r="4" fill="#175cd3"/>
+<text x="742" y="706" class="pin" text-anchor="end">8  D7 / RX</text>
+<text x="742" y="720" class="small" text-anchor="end">UART cmd in</text>
+<circle cx="750" cy="704" r="4" fill="#175cd3"/>
+<rect x="562" y="406" width="56" height="14" rx="3" fill="#e4e7ec" stroke="#667085" stroke-width="1.5"/>
+<text x="590" y="417" class="small" text-anchor="middle">USB-C</text>
+<path d="M590 406 v-14" fill="none" stroke="#667085" stroke-width="2" marker-end="url(#usbArrow)"/>
+<path d="M304 583 H380 V832 H870 V583 H900" class="gnd"/>
+<text x="372" y="850" class="gndtext" text-anchor="end">GND lead</text>
+<text x="372" y="866" class="small" text-anchor="end">J2 → under U1 → J6</text>
+<path d="M750 514 H870 V832" class="gnd"/>
+<path d="M304 507 H334 V498" class="v5"/>
+<line x1="334" y1="438" x2="334" y2="454" class="v5"/>
+<line x1="320" y1="454" x2="348" y2="454" class="v5"/>
+<line x1="320" y1="460" x2="348" y2="460" class="v5"/>
+<polygon points="322,482 346,482 334,460" fill="none" stroke="#222" stroke-width="3"/>
+<line x1="334" y1="482" x2="334" y2="498" class="v5"/>
+<text x="356" y="473" class="label">D1</text>
+<path d="M334 438 V376 H796 V476 H750" class="v5"/>
+<text x="356" y="516" class="small">1N5819 · J1 → VBUS</text>
+<text x="356" y="530" class="small">A H8 · K G7 (band) → pin 14</text>
+<line x1="368" y1="517" x2="368" y2="535" class="wire"/>
+<line x1="352" y1="535" x2="352" y2="555" class="part"/>
+<line x1="384" y1="535" x2="384" y2="555" class="part"/>
+<line x1="352" y1="555" x2="384" y2="555" class="part"/>
+<line x1="368" y1="555" x2="368" y2="573" class="wire"/>
+<text x="392" y="549" class="label">C1
+100µF
+16V</text>
+<path d="M334 498 V517 H368" class="v5"/>
+<path d="M304 583 H368 V573" class="gnd"/>
+<path d="M368 573 H380" class="gnd"/>
+<path d="M430 704 H304 V659" class="uart"/>
+<path d="M304 735 H326 V778 H836 V704 H750" class="uart"/>
+<path d="M750 552 H784 V507 H900" class="v33"/>
+<line x1="784" y1="529" x2="784" y2="537" class="v33"/>
+<line x1="762" y1="537" x2="806" y2="537" class="part"/>
+<line x1="762" y1="551" x2="806" y2="551" class="part"/>
+<path d="M784 551 H870 V832" class="gnd"/>
+<text x="814" y="538" class="label">C3</text>
+<text x="814" y="556" class="text">100 nF</text>
+<text x="814" y="572" class="small">XIAO pin 12 · near module</text>
+<path d="M430 628 H348 V798 H860 V659 H900" class="i2c"/>
+<path d="M430 666 H376 V818 H884 V735 H900" class="i2c"/>
+<text x="520" y="774" class="uarttext">RX in</text>
+<text x="520" y="794" class="i2ctext">SDA</text>
+<text x="520" y="814" class="i2ctext">SCL</text>
+<rect x="1240" y="900" width="520" height="200" rx="5" class="termbox"/>
+<text x="1256" y="924" class="label">Field cable → Board A</text>
+<text x="1256" y="946" class="small">Legacy net names SCL/SDA · UART roles below · docs/XIAO_UART_AS5600.md</text>
+<text x="1268" y="972" class="pin">T9 / GPIO44</text>
+<text x="1380" y="972" class="text">RX  ← XIAO D6 TX</text>
+<text x="1380" y="986" class="small">38400 stream 0xA5 0x56</text>
+<text x="1268" y="1004" class="pin">T10 / GPIO43</text>
+<text x="1380" y="1004" class="text">TX  → XIAO D7 RX</text>
+<text x="1380" y="1018" class="small">ASCII bridge commands</text>
+<text x="1268" y="1036" class="pin">T14 / GND</text>
+<text x="1380" y="1036" class="text">GND  ↔ XIAO GND</text>
+<text x="1380" y="1050" class="small">required</text>
+<text x="1268" y="1068" class="pin">T15 / +5V</text>
+<text x="1380" y="1068" class="text">+5V  → D1 → XIAO VBUS/5V</text>
+<text x="1380" y="1082" class="small">not Board A 3V header</text>
+<rect x="40" y="1020" width="520" height="120" rx="5" class="box"/>
+<text x="56" y="1046" class="section">Off-board · AS5600 module</text>
+<text x="56" y="1070" class="text">Short local harness from J5–J8 (+3V3, GND, SDA, SCL).</text>
+<text x="56" y="1092" class="text">Addr 0x36 · D4/D5 on XIAO · 100 kHz · see docs/components/parts/AS5600/</text>
+<rect x="580" y="1020" width="580" height="120" rx="5" class="box"/>
+<text x="596" y="1046" class="section">Wire colors (as-built · approximate)</text>
+<text x="608" y="1070" class="text">Red — +5V via D1 (1N5819), UART routes, AS5600 3V3 feed</text>
+<text x="608" y="1088" class="text">Blue — GND lead J2–J6, SDA route</text>
+<text x="608" y="1106" class="text">Orange — D7–E7 proto jumper · top bridge</text>
+<text x="608" y="1124" class="text">Yellow — C3 decoupling · D3–E2 tie</text>
+</svg>

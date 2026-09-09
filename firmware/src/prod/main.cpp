@@ -61,7 +61,11 @@ void setup() {
                   CHANGE);
 
   store.begin();
+#if defined(AS5600_UART_BRIDGE)
+  as5600.begin(pins::kAs5600UartRx, pins::kAs5600UartTx, pins::kAs5600UartBaud);
+#else
   as5600.begin(pins::kAs5600Sda, pins::kAs5600Scl, kAs5600I2cAddr);
+#endif
   bottle_key.begin();
   door.begin(&as5600);
   app.begin(&bottle_key);
@@ -69,16 +73,27 @@ void setup() {
   pinMode(15, OUTPUT);
   digitalWrite(15, HIGH);
   pinMode(GFX_BL, OUTPUT);
-  digitalWrite(GFX_BL, HIGH);
+  digitalWrite(GFX_BL, LOW);
   output_display->begin();
   output_display->setRotation(kDisplayRotation);
   canvas->begin(GFX_SKIP_OUTPUT_BEGIN);
   lcdBegin(canvas);
+  lcdDrawBoot(canvas, "Initializing network...", "");
+  canvas->flush();
+  digitalWrite(GFX_BL, HIGH);
 
-  netBegin();
+  netBegin([](const char* status, const char* detail) {
+    lcdDrawBoot(canvas, status, detail);
+    canvas->flush();
+  });
   webBegin();
 
   Serial.println(F("private-reserve production"));
+#if defined(AS5600_UART_BRIDGE)
+  Serial.println(F("AS5600: UART bridge on GPIO44 RX — docs/XIAO_UART_AS5600.md"));
+#else
+  Serial.println(F("AS5600: local I2C GPIO43/44"));
+#endif
   Serial.println(F("Status is the default screen. EC11 or web to navigate."));
 }
 
@@ -97,6 +112,11 @@ void loop() {
   }
 
   app.update();
+
+  // Read-only USB snapshot: no reset, navigation, or motor command.
+  if (Serial.available() > 0 && Serial.read() == 'd') {
+    app.printInputDiagnostics();
+  }
 
   const uint32_t now = millis();
   if (now - last_frame_ms >= 100) {

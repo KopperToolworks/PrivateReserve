@@ -19,6 +19,9 @@ enum class Screen : uint8_t {
   DiagMenu,
   DiagBottleKey,
   DiagShaft,
+#if defined(AS5600_UART_BRIDGE)
+  DiagUartBridge,
+#endif
   DiagLimits,
   DiagRockers,
   DiagCurrent,
@@ -42,6 +45,7 @@ enum class Screen : uint8_t {
   CalCloseMarker,
   CalSeated,
   CalStroke,
+  CalSpringTakeup,
   CalLearnEmpty,
   CalLearnLoaded,
   CalReview,
@@ -215,6 +219,11 @@ struct CalRecord {
   uint32_t profile_accel = 3000;
   uint32_t profile_cruise_ms = 6000;
   uint32_t profile_decel = 3000;
+  // Append-only extension: older calibration blobs retain their existing fields.
+  bool spring_windup_ok = false;
+  float spring_windup_inches = 0;
+  int32_t spring_windup_counts = 0;
+  uint16_t spring_windup_duty = 0;
 };
 
 struct View {
@@ -229,6 +238,9 @@ struct View {
   char hero_cls = ' ';
   char hero_right[36] = "";
   char hero_right2[36] = "";
+  bool show_shaft_dial = false;
+  uint16_t shaft_dial_raw = 0;
+  bool shaft_dial_ok = false;
 
   bool show_travel = false;
   bool show_amps = false;
@@ -293,6 +305,7 @@ struct View {
   uint8_t graph = 0;
   uint8_t live_bin = 0;
   uint8_t spark = 0;
+  uint8_t bridge_graph = 0;  // 0=none, 1=ping RTT, 2=snap mag, 3=raw delta
   bool show_qr = false;
 };
 

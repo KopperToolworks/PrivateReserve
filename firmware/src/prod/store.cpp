@@ -1,7 +1,9 @@
 #include "store.h"
+#include "spring_takeup.h"
 
 #include <Preferences.h>
 #include <cstring>
+#include <cstddef>
 #include <esp_task_wdt.h>
 
 #if __has_include("wifi_secrets.h")
@@ -80,11 +82,9 @@ void restoreApDefaults(Settings& s, bool& dirty) {
 void Store::copyPendingFromLive() { pending = settings; }
 
 int32_t Store::derivedStepsPerInch() const {
-  if (cal.stroke_ok && settings.stroke_inches > 0.1f && cal.seated_counts > 0) {
-    return static_cast<int32_t>(
-        static_cast<float>(cal.seated_counts) / settings.stroke_inches + 0.5f);
-  }
-  return cal.steps_per_inch;
+  return cal.stroke_ok && cal.open_marker_ok && cal.close_marker_ok
+             ? markerCountsPerInch(cal.close_edge_counts, settings.stroke_inches)
+             : 0;
 }
 
 bool Store::tablesArmed() const {
@@ -133,7 +133,8 @@ void Store::load() {
   forceTerm(settings.wifi_ap_password, sizeof(settings.wifi_ap_password));
   bool persist = false;
   restoreApDefaults(settings, persist);
-  nvs.getBytes("cal", &cal, sizeof(cal));
+  cal = CalRecord{};
+  const size_t cal_bytes = nvs.getBytes("cal", &cal, sizeof(cal));
   nvs.getBytes("tempty", &empty_table, sizeof(empty_table));
   nvs.getBytes("tload", &loaded_table, sizeof(loaded_table));
   if (settings.ec11_hold_min_ms < 150 || settings.ec11_hold_min_ms > 800) {
@@ -156,6 +157,20 @@ void Store::load() {
     cal = CalRecord{};
     clearTable(empty_table);
     clearTable(loaded_table);
+  }
+  if (cal_bytes > 0 && cal_bytes <= offsetof(CalRecord, spring_windup_ok)) {
+    // Legacy stroke entry measured to the seated stop. The new scale uses the
+    // marker-to-marker distance; preserve markers, but require that measurement.
+    cal.stroke_ok = false;
+    markTablesStale();
+  }
+  const int32_t spring_counts =
+      springTakeupCounts(cal.spring_windup_inches, derivedStepsPerInch());
+  if (cal.spring_windup_ok &&
+      (cal.spring_windup_duty != kSpringTakeupDuty ||
+       spring_counts < 0 || spring_counts != cal.spring_windup_counts)) {
+    cal.spring_windup_ok = false;
+    markTablesStale();
   }
   pending = settings;
 }

@@ -9,8 +9,11 @@
 #endif
 
 // Pin map — LilyGo T-Display-S3 (production). See docs/T-Display-S3_Pinout.md
-// Motor rotation: AS5600 I²C. Genie optical encoder is not used.
-// Firmware is not fully defined (NVS, snug, frozen env matrix still open).
+// Motor rotation: AS5600. Local I²C on GPIO43/44, or UART bridge — see
+// docs/XIAO_UART_AS5600.md (env tdisplay_s3_prod_uart + xiao_as5600_bridge).
+#if defined(AS5600_UART_BRIDGE)
+#include "as5600_link.h"
+#endif
 namespace pins {
 
 constexpr uint8_t kUserButton = 14;       // On-board button (cycle views)
@@ -24,6 +27,12 @@ constexpr uint8_t kOpenButton = 10;       // Dual paralleled rockers, active-low
 constexpr uint8_t kCloseButton = 18;      // Dual paralleled rockers, active-low
 constexpr uint8_t kAs5600Sda = 43;
 constexpr uint8_t kAs5600Scl = 44;
+#if defined(AS5600_UART_BRIDGE)
+// Former I²C wires: XIAO D6 TX -> GPIO44 RX (T9). docs/XIAO_UART_AS5600.md
+constexpr uint8_t kAs5600UartRx = 44;
+constexpr uint8_t kAs5600UartTx = 43;
+constexpr uint32_t kAs5600UartBaud = as5600_link::kDefaultBaud;
+#endif
 // EC11 rotary encoder — LEFT header GPIO11–13
 constexpr uint8_t kRotaryClk = 11;
 constexpr uint8_t kRotaryDt = 12;

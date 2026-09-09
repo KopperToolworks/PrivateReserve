@@ -149,6 +149,33 @@ void App::composeDiag() {
 
   if (screen_ == Screen::DiagMenu) {
     copy(view_.hdr_mode, sizeof(view_.hdr_mode), "DIAG - menu");
+    const bool saved_position_known = door.positionTrusted() &&
+        store.cal.open_marker_ok && store.cal.close_marker_ok &&
+        store.cal.close_edge_counts != 0;
+    const char* limit_status = !run_saved_mode_ ? "ready" :
+        !door.busOk() ? "readings lost" :
+        !saved_position_known ? "calibrate" : "ready";
+    const uint8_t limit_pip = !run_saved_mode_ ? 1 :
+        !door.busOk() ? 3 : !saved_position_known ? 2 : 1;
+#if defined(AS5600_UART_BRIDGE)
+    const char* labels[15] = {
+        "Bottle door key - 49E",
+        "Motor rotary encoder - AS5600",
+        "UART bridge commands",
+        "Limit switches",
+        "Override rockers",
+        "Motor current load - ACS712",
+        "Motor PWM and direction",
+        "Jog by time",
+        "Jog by position",
+        "Run to limit",
+        "Obstruction test",
+        "Obstruction table",
+        "EC11 knob and button",
+        "Network and OTA",
+        "Stored calibration"};
+    char vals[15][16];
+#else
     const char* labels[14] = {
         "Bottle door key - 49E",
         "Motor rotary encoder - AS5600",
@@ -165,25 +192,63 @@ void App::composeDiag() {
         "Network and OTA",
         "Stored calibration"};
     char vals[14][16];
+#endif
     copy(vals[0], 16, key_->present() ? "present" : "absent");
     copy(vals[1], 16,
-         door.magnetOk() ? "ok" : (door.busOk() ? "no mag" : "no i2c"));
+#if defined(AS5600_UART_BRIDGE)
+         door.busOk() ? "ok" : "stale");
+#else
+         door.busOk() ? "ok" : "no i2c");
+#endif
+#if defined(AS5600_UART_BRIDGE)
+    copy(vals[2], 16,
+         door.bridgeBusy() ? "wait" : (door.bridgeReplyReady() ? "ok" : "idle"));
+    copy(vals[3], 16, door.bothMarks() ? "BOTH" : "clear");
+    copy(vals[4], 16, close_rocker ? "close held" : (open_rocker ? "open held" : "off"));
+    snprintf(vals[5], 16, "%.2f A", fabsf(door.amps()));
+    copy(vals[6], 16, door.idle() ? "idle" : phaseName(door.phase()));
+    copy(vals[7], 16, "ready");
+    copy(vals[8], 16, door.busOk() ? "ready" : "readings lost");
+    copy(vals[9], 16, limit_status);
+    copy(vals[10], 16, "moves motor");
+    copy(vals[11], 16, store.tablesArmed() ? "armed" : "stale");
+    copy(vals[12], 16, "ok");
+    copy(vals[13], 16, sta_up_ ? "STA" : "AP");
+    copy(vals[14], 16, store.somReady() ? "ok" : "setup");
+    uint8_t pips[15] = {1, 0, 1, 0, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1};
+    pips[1] = door.busOk() ? 1 : 3;
+    pips[2] = door.bridgeBusy() ? 2 : 1;
+    pips[3] = door.bothMarks() ? 3 : 1;
+    pips[7] = 1;
+    pips[8] = door.busOk() ? 1 : 3;
+    pips[9] = limit_pip;
+    pips[11] = store.tablesArmed() ? 1 : 2;
+    pips[14] = store.somReady() ? 1 : 2;
+    for (uint8_t i = 0; i < 15; ++i) {
+      listItem(i, labels[i], vals[i], pips[i], i == cursor_);
+    }
+    const uint8_t start = compactMenu(15);
+    snprintf(view_.hdr_net, sizeof(view_.hdr_net), "%u-%u of 15",
+             start + 1, start + view_.nitems);
+#else
     copy(vals[2], 16, door.bothMarks() ? "BOTH" : "clear");
     copy(vals[3], 16, close_rocker ? "close held" : (open_rocker ? "open held" : "off"));
     snprintf(vals[4], 16, "%.2f A", fabsf(door.amps()));
     copy(vals[5], 16, door.idle() ? "idle" : phaseName(door.phase()));
-    copy(vals[6], 16, "no encoder");
-    copy(vals[7], 16, door.magnetOk() ? "needs enc" : "locked");
-    copy(vals[8], 16, "no encoder");
+    copy(vals[6], 16, "ready");
+    copy(vals[7], 16, door.busOk() ? "ready" : "readings lost");
+    copy(vals[8], 16, limit_status);
     copy(vals[9], 16, "moves motor");
     copy(vals[10], 16, store.tablesArmed() ? "armed" : "stale");
     copy(vals[11], 16, "ok");
     copy(vals[12], 16, sta_up_ ? "STA" : "AP");
     copy(vals[13], 16, store.somReady() ? "ok" : "setup");
     uint8_t pips[14] = {1, 0, 0, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1};
-    pips[1] = door.magnetOk() ? 1 : (door.busOk() ? 2 : 3);
+    pips[1] = door.busOk() ? 1 : 3;
     pips[2] = door.bothMarks() ? 3 : 1;
-    pips[7] = door.magnetOk() ? 2 : 3;
+    pips[6] = 1;
+    pips[7] = door.busOk() ? 1 : 3;
+    pips[8] = limit_pip;
     pips[10] = store.tablesArmed() ? 1 : 2;
     pips[13] = store.somReady() ? 1 : 2;
     for (uint8_t i = 0; i < 14; ++i) {
@@ -192,6 +257,7 @@ void App::composeDiag() {
     const uint8_t start = compactMenu(14);
     snprintf(view_.hdr_net, sizeof(view_.hdr_net), "%u-%u of 14",
              start + 1, start + view_.nitems);
+#endif
     ftr3("TURN scroll", "PRESS open", "HOLD exit");
     return;
   }
@@ -261,27 +327,169 @@ void App::composeDiag() {
                static_cast<long>(door.position()));
       snprintf(view_.hero_sub, sizeof(view_.hero_sub), "%d%% of span - raw %u",
                view_.pos_pct, door.rawAngle());
-      snprintf(view_.hero_right, sizeof(view_.hero_right), "%.1f deg",
+      snprintf(view_.hero_right, sizeof(view_.hero_right), "%.0f°",
                door.rawAngle() * (360.0f / 4096.0f));
       snprintf(view_.hero_right2, sizeof(view_.hero_right2), "%.1f rev/s",
                door.revPerSec());
-      row(0, "I2C 0x36", door.busOk() ? "ACK" : "NACK", !door.busOk());
+      view_.show_shaft_dial = true;
+      view_.shaft_dial_raw = door.rawAngle();
+      view_.shaft_dial_ok = door.busOk();
+      snprintf(tmp, sizeof(tmp), "%s link", door.linkLabel());
+#if defined(AS5600_UART_BRIDGE)
+      if (door.busOk()) {
+        snprintf(tmp2, sizeof(tmp2), "OK - %lu ms",
+                 static_cast<unsigned long>(door.linkAgeMs()));
+      } else if (door.linkAgeMs() == UINT32_MAX) {
+        copy(tmp2, sizeof(tmp2), "STALE - no frames");
+      } else {
+        snprintf(tmp2, sizeof(tmp2), "STALE - %lu ms",
+                 static_cast<unsigned long>(door.linkAgeMs()));
+      }
+      row(0, tmp, tmp2, !door.busOk());
+#else
+      row(0, tmp, door.busOk() ? "OK" : "NACK", !door.busOk());
+#endif
       snprintf(tmp, sizeof(tmp), "%u - %s", door.rawAngle(), door.magnetLabel());
       row(1, "raw angle - magnet", tmp, !door.magnetOk());
       snprintf(tmp, sizeof(tmp), "%u", door.agc());
-      row(2, "AGC (mid ~128)", tmp, !door.busOk());
-      snprintf(tmp, sizeof(tmp), "+/- %ld cnt",
-               static_cast<long>(store.settings.as5600_jitter_counts));
-      row(3, "jitter band at rest", tmp);
-      snprintf(tmp, sizeof(tmp), "%ld / %ld cnt",
-               static_cast<long>(store.cal.drift_open),
-               static_cast<long>(store.cal.drift_close));
-      row(4, "drift last re-sync (open / close)", tmp);
-      view_.nrows = 5;
+      row(2, "AGC (mid ~64 at 3.3 V)", tmp, !door.busOk());
+      snprintf(tmp, sizeof(tmp), "%u", door.magnitude());
+      row(3, "field magnitude", tmp, !door.busOk());
+      if (shaft_target_set_) {
+        snprintf(tmp, sizeof(tmp), "%.1f deg", door.shaftJogTarget() * (360.0 / 4096.0));
+      } else {
+        copy(tmp, sizeof(tmp), "turn knob to set");
+      }
+      row(4, "target - 10 deg/step - 15%", tmp);
+      const char* motor_status = door.phase() == DoorPhase::Fault ? faultName(door.fault()) :
+          door.shaftJogActive() ? phaseName(door.phase()) :
+          (ignore_[0] ? ignore_ : (shaft_target_set_ && door.lastHint()[0] ?
+                                 door.lastHint() : "idle"));
+      row(5, "motor state", motor_status);
+      view_.nrows = 6;
+#if defined(AS5600_UART_BRIDGE)
+      pin("GPIO43/44 - T10/T9 - UART bridge - 12-bit", "38400 baud - remote I2C");
+#else
       pin("GPIO43/44 - T10/T9 - I2C 0x36 - 12-bit", "4096 cnt/rev - 100 kHz");
-      ftr2("PRESS zero log", "HOLD back");
+#endif
+      ftr3("TURN target", "PRESS stop", "HOLD back");
       break;
     }
+
+#if defined(AS5600_UART_BRIDGE)
+    case Screen::DiagUartBridge: {
+      hdr("UART bridge");
+      view_.hero = View::Hero::Action;
+      if (bridge_graph_cmd_ == 0) {
+        view_.bridge_graph = 1;
+      } else if (bridge_graph_cmd_ == 1) {
+        view_.bridge_graph = 2;
+      } else if (bridge_graph_cmd_ == 2) {
+        view_.bridge_graph = 3;
+      } else {
+        view_.bridge_graph = 0;
+      }
+      formatBridgeHero(view_.hero_big, sizeof(view_.hero_big));
+      if (bridge_graph_cmd_ >= 0 && bridge_stream_hist_count_ > 0) {
+        const char* mode = bridge_stream_running_ ? "streaming" : "stopped";
+        if (bridge_graph_cmd_ == 1) {
+          snprintf(view_.hero_sub, sizeof(view_.hero_sub),
+                   "%s · %u · AGC %u · raw %u", mode,
+                   bridge_stream_hist_count_, bridge_stream_last_agc_,
+                   bridge_stream_last_raw_);
+        } else if (bridge_graph_cmd_ == 2) {
+          snprintf(view_.hero_sub, sizeof(view_.hero_sub),
+                   "%s · %u · raw %u", mode, bridge_stream_hist_count_,
+                   bridge_stream_last_raw_);
+        } else {
+          snprintf(view_.hero_sub, sizeof(view_.hero_sub), "%s · %u samples", mode,
+                   bridge_stream_hist_count_);
+        }
+        bool warn = bridge_stream_running_ && door.bridgeBusy();
+        if (!warn) {
+          const uint8_t idx = bridgeStreamHistChronoIndex(
+              bridge_stream_hist_count_ - 1);
+          if (bridge_graph_cmd_ == 0) {
+            warn = bridge_stream_hist_[idx] >= as5600_link::kCmdTimeoutMs;
+          } else if (bridge_graph_cmd_ == 1) {
+            const uint8_t st = bridge_stream_snap_status_[idx];
+            warn = st >= 0xFD || !as5600_link::magnetStatusOk(st);
+          } else if (bridge_graph_cmd_ == 2) {
+            warn = !door.busOk() || bridge_stream_hist_[idx] > 8;
+          }
+        }
+        view_.hero_cls = warn ? 'm' : 'k';
+      } else if (door.bridgeBusy()) {
+        copy(view_.hero_sub, sizeof(view_.hero_sub), "waiting for bridge reply");
+        view_.hero_cls = 'm';
+      } else if (door.bridgeReplyReady()) {
+        const as5600_link::BridgeReply& r = door.bridgeReply();
+        if (r.type == as5600_link::kReplyPong) {
+          snprintf(view_.hero_sub, sizeof(view_.hero_sub), "bridge up %lu ms",
+                   static_cast<unsigned long>(r.uptime_ms));
+          view_.hero_cls = 'k';
+        } else if (r.type == as5600_link::kReplySnap) {
+          snprintf(view_.hero_sub, sizeof(view_.hero_sub),
+                   "mag %u · AGC %u · raw %u", r.snap_magnitude, r.snap_agc,
+                   r.snap_raw);
+          view_.hero_cls =
+              as5600_link::magnetStatusOk(r.snap_status) ? 'k' : 'm';
+        } else {
+          copy(view_.hero_sub, sizeof(view_.hero_sub), "last reply below");
+          view_.hero_cls = 'k';
+        }
+      } else {
+        copy(view_.hero_sub, sizeof(view_.hero_sub), "select a command");
+        view_.hero_cls = 'k';
+      }
+      static const char* kCmd[] = {"PING", "SNAP", "LIVE", "JITTER 500 ms", "SCAN"};
+      for (uint8_t i = 0; i < 5; ++i) {
+        const char* val = "send";
+        if (bridge_graph_cmd_ == static_cast<int8_t>(i)) {
+          if (bridge_stream_running_) {
+            val = (cursor_ == i) ? "stop" : "streaming";
+          } else if (bridge_stream_hist_count_ > 0) {
+            val = (cursor_ == i) ? "selected" : "hold";
+          }
+        } else if (i == cursor_) {
+          val = "selected";
+        }
+        row(i, kCmd[i], val, false, i == cursor_);
+      }
+      if (door.bridgeBusy()) {
+        copy(tmp, sizeof(tmp), "pending");
+      } else if (door.bridgeReplyReady()) {
+        const as5600_link::BridgeReply& r = door.bridgeReply();
+        if (r.type == as5600_link::kReplyNack) {
+          if (r.nack_code == 0xFF) {
+            copy(tmp, sizeof(tmp), "timeout");
+          } else if (r.nack_code == as5600_link::kNackBusy) {
+            copy(tmp, sizeof(tmp), "bridge busy");
+          } else if (r.nack_code == as5600_link::kNackI2c) {
+            copy(tmp, sizeof(tmp), "I2C fail");
+          } else {
+            copy(tmp, sizeof(tmp), "nack");
+          }
+        } else {
+          snprintf(tmp, sizeof(tmp), "id %u", r.req_id);
+        }
+      } else {
+        copy(tmp, sizeof(tmp), "idle");
+      }
+      row(5, "bridge status", tmp, door.bridgeBusy());
+      view_.nrows = 6;
+      pin("GPIO43 TX -> XIAO D7 RX", "38400 8N1 - read-only AS5600");
+      if (bridge_stream_running_ && bridge_graph_cmd_ >= 0 &&
+          cursor_ == static_cast<uint8_t>(bridge_graph_cmd_)) {
+        ftr2("PRESS stop", "HOLD back");
+      } else if (door.bridgeBusy()) {
+        ftr2("reply pending", "HOLD back");
+      } else {
+        ftr2("PRESS send", "HOLD back");
+      }
+      break;
+    }
+#endif
 
     case Screen::DiagLimits:
       hdr("limit markers");
@@ -313,19 +521,39 @@ void App::composeDiag() {
         copy(view_.tiles[1].g, sizeof(view_.tiles[1].g),
              gpioLvl(pins::kLimitUpper));
       }
-      row(0, "polarity", "HIGH = marker or cut wire");
+      row(0, "polarity (TURN here)",
+          door.limitBenchNo() ? "BENCH NO until reboot" : "NC product", false,
+          cursor_ == 2);
       row(1, "both active check", door.bothMarks() ? "FAIL" : "pass",
           door.bothMarks());
       snprintf(tmp, sizeof(tmp), "%ld cnt", static_cast<long>(door.position()));
       row(2, "position now", tmp);
-      snprintf(tmp, sizeof(tmp), "%ld cnt",
-               static_cast<long>(store.settings.travel_cap_counts));
-      row(3, "overtravel cap past marker", tmp);
+      if (cursor_ == 2) {
+        if (door.limitBenchNo()) {
+          row(3, "PRESS once", "restore NC");
+        } else if (confirm_hits_ == 0) {
+          row(3, "PRESS twice", "NO bench, not saved");
+        } else {
+          row(3, "PRESS again", "confirm NO bench");
+        }
+      } else {
+        snprintf(tmp, sizeof(tmp), "%ld cnt",
+                 static_cast<long>(store.settings.travel_cap_counts));
+        row(3, "overtravel cap", tmp);
+      }
       view_.nrows = 4;
       snprintf(lv, sizeof(lv), "17: %s - 03: %s", gpioLvl(pins::kLimitUpper),
                gpioLvl(pins::kLimitLower));
-      pin("NC -> GND - INPUT_PULLUP - HIGH=marker", lv);
-      ftr3("TURN select", "PRESS force", "HOLD back");
+      if (door.limitBenchNo()) {
+        pin("NO to GND - PULLUP - LOW=marker", lv);
+      } else {
+        pin("NC to GND - INPUT_PULLUP - HIGH=marker", lv);
+      }
+      ftr3("TURN select",
+           cursor_ == 2 ? (door.limitBenchNo() ? "PRESS restore NC"
+                                              : "PRESS confirm NO")
+                        : "PRESS force",
+           "HOLD back");
       break;
 
     case Screen::DiagRockers: {
@@ -466,19 +694,14 @@ void App::composeDiag() {
     case Screen::DiagJogCounts:
       hdr("jog by position");
       view_.hero = View::Hero::Warn;
-      if (!door.magnetOk()) {
+      if (!door.busOk()) {
         copy(view_.hero_big, sizeof(view_.hero_big), "ENCODER REQUIRED");
-        if (!door.busOk()) {
-          copy(view_.hero_sub, sizeof(view_.hero_sub),
-               "I2C NACK - chip unread at 0x36");
-        } else {
-          snprintf(view_.hero_sub, sizeof(view_.hero_sub), "STATUS: magnet %s",
-                   door.magnetLabel());
-        }
+        copy(view_.hero_sub, sizeof(view_.hero_sub),
+             "Position readings lost - check I2C / UART");
       } else {
         copy(view_.hero_big, sizeof(view_.hero_big), "MOTOR LIVE - COUNTS");
         copy(view_.hero_sub, sizeof(view_.hero_sub),
-             "stops if encoder is lost");
+             "stops if position readings are lost");
       }
       view_.show_travel = true;
       {
@@ -494,8 +717,25 @@ void App::composeDiag() {
                static_cast<long>(store.settings.jog_step_counts),
                static_cast<long>(door.jogRemainingCounts()));
       row(1, "step - remaining", tmp, false, cursor_ == 2);
-      view_.nrows = 2;
-      view_.spark = 2;
+      row(2, "motor", door.phase() == DoorPhase::Fault ? faultName(door.fault()) :
+          door.running() ? phaseName(door.phase()) : door.lastHint());
+      if (door.phase() == DoorPhase::RelaySettle) {
+        const uint32_t wait = store.settings.pwm_blank_after_dir_ms >
+                                     store.settings.relay_settle_ms
+                                 ? store.settings.pwm_blank_after_dir_ms
+                                 : store.settings.relay_settle_ms;
+        snprintf(tmp, sizeof(tmp), "%lu / %lu ms",
+                 static_cast<unsigned long>(door.phaseElapsedMs()),
+                 static_cast<unsigned long>(wait));
+      } else {
+        copy(tmp, sizeof(tmp), "-");
+      }
+      row(3, "settle elapsed / wait", tmp);
+      snprintf(tmp, sizeof(tmp), "%u %%",
+               static_cast<unsigned>((door.duty() * 100u + kPwmMaxDuty / 2u) /
+                                     kPwmMaxDuty));
+      row(4, "actual PWM", tmp);
+      view_.nrows = 5;
       snprintf(lv, sizeof(lv), "%ld cnt - %s",
                static_cast<long>(door.position()), door.magnetLabel());
       pin("AS5600 T5 / T6", lv);
@@ -503,7 +743,7 @@ void App::composeDiag() {
         ftr3("TURN duty 5-25%", "PRESS next", "HOLD exit");
       } else if (cursor_ == 2) {
         ftr3("TURN step 16-512", "PRESS next", "HOLD exit");
-      } else if (!door.magnetOk()) {
+      } else if (!door.busOk()) {
         ftr3("encoder locked", "PRESS edit", "HOLD exit");
       } else if (door.idle()) {
         ftr3("TURN jog", "PRESS edit", "HOLD exit");
@@ -516,40 +756,52 @@ void App::composeDiag() {
       hdr("run to limit");
       view_.hero = View::Hero::Warn;
       copy(view_.hero_big, sizeof(view_.hero_big), "MOTOR LIVE - LIMIT");
-      if (ignore_[0]) {
+      if (door.phase() == DoorPhase::Fault) {
+        copy(view_.hero_sub, sizeof(view_.hero_sub), faultName(door.fault()));
+      } else if (ignore_[0]) {
         copy(view_.hero_sub, sizeof(view_.hero_sub), ignore_);
+      } else if (!door.running() && door.lastHint()[0]) {
+        copy(view_.hero_sub, sizeof(view_.hero_sub), door.lastHint());
       } else {
         copy(view_.hero_sub, sizeof(view_.hero_sub),
-             "encoder unused - stop on marker");
+             run_saved_mode_ ? "stop at saved encoder position" : "stop on physical switch");
       }
-      view_.show_travel = false;
+      view_.show_travel = true;
+      view_.pos_known = view_.pos_known && door.busOk();
       view_.ntiles = 2;
       view_.tile_cols = 2;
-      copy(view_.tiles[0].k, sizeof(view_.tiles[0].k), "Open to GPIO17");
+      copy(view_.tiles[0].k, sizeof(view_.tiles[0].k), run_saved_mode_ ? "Open - saved" : "Open to GPIO17");
       copy(view_.tiles[0].v, sizeof(view_.tiles[0].v),
-           door.openMark() ? "AT MARK" : "CLEAR");
+           run_saved_mode_ ? "0% target" : (door.openMark() ? "AT MARK" : "CLEAR"));
       view_.tiles[0].pip = door.openMark() ? 1 : 0;
       view_.tiles[0].sel = cursor_ == 0;
-      copy(view_.tiles[0].g, sizeof(view_.tiles[0].g), gpioLvl(pins::kLimitUpper));
-      copy(view_.tiles[1].k, sizeof(view_.tiles[1].k), "Close to GPIO03");
+      copy(view_.tiles[0].g, sizeof(view_.tiles[0].g),
+           run_saved_mode_ ? "0 cnt" : gpioLvl(pins::kLimitUpper));
+      copy(view_.tiles[1].k, sizeof(view_.tiles[1].k), run_saved_mode_ ? "Close - saved" : "Close to GPIO03");
       copy(view_.tiles[1].v, sizeof(view_.tiles[1].v),
-           door.closeMark() ? "AT MARK" : "CLEAR");
+           run_saved_mode_ ? "100% target" : (door.closeMark() ? "AT MARK" : "CLEAR"));
       view_.tiles[1].pip = door.closeMark() ? 1 : 0;
       view_.tiles[1].sel = cursor_ == 1;
-      copy(view_.tiles[1].g, sizeof(view_.tiles[1].g), gpioLvl(pins::kLimitLower));
+      if (run_saved_mode_) {
+        snprintf(view_.tiles[1].g, sizeof(view_.tiles[1].g), "%ld cnt",
+                 static_cast<long>(store.cal.close_edge_counts));
+      } else {
+        copy(view_.tiles[1].g, sizeof(view_.tiles[1].g), gpioLvl(pins::kLimitLower));
+      }
       {
         const int pct = static_cast<int>(
-            (static_cast<uint32_t>(store.settings.pwm_jog_duty) * 100u +
+            (static_cast<uint32_t>(door.duty()) * 100u +
              (kPwmMaxDuty / 2u)) /
             kPwmMaxDuty);
         snprintf(tmp, sizeof(tmp), "%d %% - %s", pct, phaseName(door.phase()));
-        row(0, "jog duty - phase", tmp);
+        row(0, "stop using", run_saved_mode_ ? "SAVED POSITION" : "PHYSICAL SWITCH",
+            false, cursor_ == 2);
       }
       view_.nrows = 1;
       view_.spark = 1;
-      pin("GPIO16 - GPIO21", "encoder ignored");
+      pin(tmp, view_.pos_known ? "position tracked" : "position unknown");
       if (door.idle()) {
-        ftr3("TURN select", "PRESS run", "HOLD exit");
+        ftr3("TURN select", cursor_ == 2 ? "PRESS change" : "PRESS run", "HOLD exit");
       } else {
         ftr3("TURN ignored", "PRESS stop", "HOLD exit");
       }
@@ -703,7 +955,9 @@ void App::composeDiag() {
                          "armed"),
                stagePip(store.cal.table_loaded_ok, store.cal.table_loaded_stale),
                false);
-      listItem(6, "NVS format v3", "blob", 1, false);
+      snprintf(tmp, sizeof(tmp), "%.3f in @ 25%%", store.cal.spring_windup_inches);
+      listItem(6, "Spring take-up", store.cal.spring_windup_ok ? tmp : "needed",
+               stagePip(store.cal.spring_windup_ok, false), false);
       compactMenu(7);
       pin("NVS - format v3", store.somReady() ? "SOM ready" : "needs setup");
       ftr2("PRESS open", "HOLD back");
@@ -721,7 +975,7 @@ void App::composeCal() {
   };
 
   if (screen_ == Screen::CalMenu) {
-    hdr("stages", "10 items");
+    hdr("stages", "11 items");
     listItem(0, "1 - Baselines (current, shaft)",
              stageWord(store.cal.current_zero_ok && store.cal.jitter_ok, false,
                        "done"),
@@ -746,24 +1000,30 @@ void App::composeCal() {
     listItem(5, "6 - Stroke entry",
              stageWord(store.cal.stroke_ok, false, "ok"),
              stagePip(store.cal.stroke_ok, false), cursor_ == 5);
-    listItem(6, "7 - Obstruction table - empty",
+    char spring_value[24];
+    snprintf(spring_value, sizeof(spring_value), "%.3f in", store.cal.spring_windup_inches);
+    listItem(6, "7 - Spring take-up",
+             store.cal.spring_windup_ok ? spring_value : "needed",
+             stagePip(store.cal.spring_windup_ok, false), cursor_ == 6);
+    listItem(7, "8 - Obstruction table - empty",
              stageWord(store.cal.table_empty_ok, store.cal.table_empty_stale,
                        "armed"),
              stagePip(store.cal.table_empty_ok, store.cal.table_empty_stale),
-             cursor_ == 6);
-    listItem(7, "8 - Obstruction table - loaded",
+             cursor_ == 7);
+    listItem(8, "9 - Obstruction table - loaded",
              stageWord(store.cal.table_loaded_ok, store.cal.table_loaded_stale,
                        "optional"),
              stagePip(store.cal.table_loaded_ok, store.cal.table_loaded_stale),
-             cursor_ == 7);
-    listItem(8, "9 - Bottle door key - 49E",
+             cursor_ == 8);
+    listItem(9, "10 - Bottle door key - 49E",
              stageWord(store.cal.bottle_key_ok, false, "done"),
-             stagePip(store.cal.bottle_key_ok, false), cursor_ == 8);
-    listItem(9, "Review and save", door.idle() ? "ready" : "motor busy", 1,
-             cursor_ == 9);
-    const uint8_t start = compactMenu(10);
-    snprintf(view_.hdr_net, sizeof(view_.hdr_net), "%u-%u of 10", start + 1,
+             stagePip(store.cal.bottle_key_ok, false), cursor_ == 9);
+    listItem(10, "Review and save", door.idle() ? "ready" : "motor busy", 1,
+             cursor_ == 10);
+    const uint8_t start = compactMenu(11);
+    snprintf(view_.hdr_net, sizeof(view_.hdr_net), "%u-%u of 11", start + 1,
              start + view_.nitems);
+    copy(view_.hero_sub, sizeof(view_.hero_sub), calNote);
     ftr3("TURN scroll", "PRESS open", "HOLD exit");
     return;
   }
@@ -778,19 +1038,24 @@ void App::composeCal() {
     copy(view_.hero_sub, sizeof(view_.hero_sub),
          "140 V motor - no physical E-stop installed");
     view_.nitems = 3;
-    listItem(0, "Travel path clear of tools and people", "",
+    listItem(0, "Path clear: no tools or people", "",
              path_ok_[0] ? 1 : 0, cursor_ == 0);
-    listItem(1, "Both marker switches wired and reading LOW", "",
+    listItem(1, "Both markers wired and tested", "",
              path_ok_[1] ? 1 : 0, cursor_ == 1);
-    listItem(2, "Racks empty for this stage", "", path_ok_[2] ? 1 : 0,
+    listItem(2, cal_target_ == Screen::CalSpringTakeup
+                    ? "Racks empty; spring tension final" : "Racks empty for this stage",
+             "", path_ok_[2] ? 1 : 0,
              cursor_ == 2);
+    if (cal_target_ == Screen::CalSpringTakeup) {
+      copy(view_.hero_sub, sizeof(view_.hero_sub), "OPEN pulse: 25% for 1.5 s - measure spring flex");
+    }
     ftr3("TURN tick", "PRESS start", "HOLD cancel");
     return;
   }
 
   switch (screen_) {
     case Screen::CalCurrentZero:
-      hdr("baseline - current", "1a of 9");
+      hdr("baseline - current", "1a of 10");
       view_.hero = View::Hero::Action;
       snprintf(view_.hero_big, sizeof(view_.hero_big), "%.3f", door.zeroVolts());
       view_.hero_cls = 'k';
@@ -810,14 +1075,14 @@ void App::composeCal() {
       break;
 
     case Screen::CalJitter:
-      hdr("baseline - shaft", "1b of 9");
+      hdr("baseline - shaft", "1b of 10");
       view_.hero = View::Hero::Action;
       snprintf(view_.hero_big, sizeof(view_.hero_big), "+/- %ld",
                static_cast<long>(jitter_max_ - jitter_min_));
       copy(view_.hero_sub, sizeof(view_.hero_sub), "peak-to-peak at rest");
       view_.hero_cls = 'k';
-      snprintf(tmp, sizeof(tmp), "%s - %s",
-               door.busOk() ? "I2C ACK" : "I2C NACK", door.magnetLabel());
+      snprintf(tmp, sizeof(tmp), "%s %s - %s", door.linkLabel(),
+               door.busOk() ? "OK" : "STALE", door.magnetLabel());
       row(0, "samples - magnet", tmp, !door.magnetOk());
       snprintf(tmp, sizeof(tmp), "%ld cnt / 500 ms",
                static_cast<long>(store.settings.as5600_min_progress_counts));
@@ -835,7 +1100,7 @@ void App::composeCal() {
       break;
 
     case Screen::CalBottleKey:
-      hdr("bottle key", "9 of 9");
+      hdr("bottle key", "10 of 10");
       view_.hero = View::Hero::Action;
       snprintf(view_.hero_big, sizeof(view_.hero_big), "%u", key_->rawAdc());
       copy(view_.hero_sub, sizeof(view_.hero_sub),
@@ -862,7 +1127,7 @@ void App::composeCal() {
       break;
 
     case Screen::CalDirection:
-      hdr("direction verify", "2 of 9");
+      hdr("direction verify", "2 of 10");
       view_.hero = View::Hero::Action;
       copy(view_.hero_big, sizeof(view_.hero_big),
            door.running() ? "CREEP OPEN" : "STOPPED");
@@ -877,34 +1142,54 @@ void App::composeCal() {
       break;
 
     case Screen::CalOpenMarker:
-      hdr("open marker", "3 of 9");
+      hdr("open marker", "3 of 10");
       view_.hero = View::Hero::Action;
-      snprintf(view_.hero_big, sizeof(view_.hero_big), "probe %u/3", probe_n_);
+      snprintf(view_.hero_big, sizeof(view_.hero_big), "probe %u/%u", probe_n_,
+               markerProbeNeed());
       snprintf(view_.hero_sub, sizeof(view_.hero_sub), "spread %ld cnt - origin 0",
                static_cast<long>(probe_spread_));
       row(0, "accepted edge becomes", "count 0");
       row(1, "mark the door here", "stroke reference");
-      row(2, "note", calNote);
-      view_.nrows = 3;
+      row(2, "motor", door.phase() == DoorPhase::Fault ? faultName(door.fault())
+                                                     : phaseName(door.phase()));
+      snprintf(tmp, sizeof(tmp), "%u %% - %s",
+               static_cast<unsigned>((door.duty() * 100u + kPwmMaxDuty / 2u) /
+                                     kPwmMaxDuty),
+               door.openMark() ? "ACTIVE" : "clear");
+      row(3, "PWM - open marker", tmp);
+      row(4, "encoder", door.busOk() ? door.magnetLabel() : "readings lost");
+      row(5, "note", door.fault() == FaultId::SensorFault
+                         ? door.lastHint() : calNote);
+      view_.nrows = 6;
       ftr2("auto probe", "HOLD cancel");
       break;
 
     case Screen::CalCloseMarker:
-      hdr("close marker", "4 of 9");
+      hdr("close marker", "4 of 10");
       view_.hero = View::Hero::Action;
-      snprintf(view_.hero_big, sizeof(view_.hero_big), "probe %u/3", probe_n_);
+      snprintf(view_.hero_big, sizeof(view_.hero_big), "probe %u/%u", probe_n_,
+               markerProbeNeed());
       snprintf(view_.hero_sub, sizeof(view_.hero_sub), "spread %ld - pos %ld",
                static_cast<long>(probe_spread_),
                static_cast<long>(door.position()));
       row(0, "span will be", "close edge - origin");
       row(1, "bins divide this span", "81 bins");
-      row(2, "note", calNote);
-      view_.nrows = 3;
+      row(2, "motor", door.phase() == DoorPhase::Fault ? faultName(door.fault())
+                                                     : phaseName(door.phase()));
+      snprintf(tmp, sizeof(tmp), "%u %% - %s",
+               static_cast<unsigned>((door.duty() * 100u + kPwmMaxDuty / 2u) /
+                                     kPwmMaxDuty),
+               door.closeMark() ? "ACTIVE" : "clear");
+      row(3, "PWM - close marker", tmp);
+      row(4, "encoder", door.busOk() ? door.magnetLabel() : "readings lost");
+      row(5, "note", door.fault() == FaultId::SensorFault
+                         ? door.lastHint() : calNote);
+      view_.nrows = 6;
       ftr2("auto probe", "HOLD cancel");
       break;
 
     case Screen::CalSeated:
-      hdr("closed seated", "5 of 9");
+      hdr("closed seated", "5 of 10");
       view_.hero = View::Hero::Action;
       snprintf(view_.hero_big, sizeof(view_.hero_big), "%ld",
                static_cast<long>(door.position()));
@@ -920,7 +1205,7 @@ void App::composeCal() {
       break;
 
     case Screen::CalStroke: {
-      hdr("stroke entry", "6 of 9");
+      hdr("stroke entry", "6 of 10");
       view_.show_entry = true;
       view_.show_range = true;
       snprintf(view_.entry_val, sizeof(view_.entry_val), "%.1f",
@@ -931,17 +1216,14 @@ void App::composeCal() {
       }
       copy(view_.entry_unit, sizeof(view_.entry_unit), "inches");
       copy(view_.entry_note, sizeof(view_.entry_note),
-           "open marker to closed seated");
+           "open marker to close marker");
       view_.range_val = static_cast<int32_t>(store.pending.stroke_inches * 10);
       view_.range_min = 100;
       view_.range_max = 480;
       view_.range_def = 320;
-      const int32_t spi = store.cal.seated_counts > 0
-                              ? static_cast<int32_t>(
-                                    store.cal.seated_counts /
-                                        store.pending.stroke_inches +
-                                    0.5f)
-                              : 0;
+      const int32_t spi = store.cal.open_marker_ok && store.cal.close_marker_ok
+                             ? markerCountsPerInch(store.cal.close_edge_counts,
+                                                   store.pending.stroke_inches) : 0;
       snprintf(tmp, sizeof(tmp), "%ld  (geom ~640)", static_cast<long>(spi));
       row(0, "derived counts/in", tmp);
       row(1, "plausibility", spi > 0 && (spi < 400 || spi > 900)
@@ -953,11 +1235,37 @@ void App::composeCal() {
       break;
     }
 
+    case Screen::CalSpringTakeup:
+      hdr("spring take-up", "7 of 10");
+      view_.hero = View::Hero::Action;
+      if (spring_pulse_running_) {
+        copy(view_.hero_big, sizeof(view_.hero_big), "OPEN PULSE");
+      } else if (spring_test_ready_) {
+        snprintf(view_.hero_big, sizeof(view_.hero_big), "%.3f in", pending_float_);
+      } else {
+        copy(view_.hero_big, sizeof(view_.hero_big), "TEST STOPPED");
+      }
+      copy(view_.hero_sub, sizeof(view_.hero_sub), calNote);
+      row(0, "test", "25% duty - 1.5 seconds");
+      row(1, "measure", "spring stretch, not door travel");
+      snprintf(tmp, sizeof(tmp), "%lld cnt", static_cast<long long>(spring_pulse_delta_));
+      row(2, "shaft travel (reference only)", tmp);
+      snprintf(tmp, sizeof(tmp), "%ld cnt", static_cast<long>(
+          springTakeupCounts(pending_float_, store.derivedStepsPerInch())));
+      row(3, "entered stretch equivalent", spring_test_ready_ ? tmp : "-");
+      row(4, "motor", door.phase() == DoorPhase::Fault ? faultName(door.fault())
+                                                     : phaseName(door.phase()));
+      view_.nrows = 5;
+      ftr3(spring_test_ready_ ? "TURN 1/16 in" : "watch spring",
+           spring_pulse_running_ ? "PRESS stop" : spring_test_ready_ ? "PRESS accept" : "PRESS retry",
+           "HOLD cancel");
+      break;
+
     case Screen::CalLearnEmpty:
     case Screen::CalLearnLoaded:
       hdr(screen_ == Screen::CalLearnEmpty ? "learn - empty"
                                            : "learn - loaded",
-          screen_ == Screen::CalLearnEmpty ? "7 of 9" : "8 of 9");
+          screen_ == Screen::CalLearnEmpty ? "8 of 10" : "9 of 10");
       view_.hero = View::Hero::Warn;
       snprintf(view_.hero_big, sizeof(view_.hero_big), "RUN %u / 6", learn_run_);
       snprintf(view_.hero_sub, sizeof(view_.hero_sub), "%s - reverse OFF",
@@ -1002,7 +1310,10 @@ void App::composeCal() {
       listItem(5, "Bottle door key",
                store.cal.bottle_key_ok ? "ok" : "missing",
                stagePip(store.cal.bottle_key_ok, false), false);
-      listItem(6, "Single NVS write", "format v3", 1, true);
+      snprintf(tmp, sizeof(tmp), "%.3f in @ 25%%", store.cal.spring_windup_inches);
+      listItem(6, "Spring take-up", store.cal.spring_windup_ok ? tmp : "missing",
+               stagePip(store.cal.spring_windup_ok, false), false);
+      compactMenu(7);
       ftr2("PRESS save", "HOLD back");
       break;
 
@@ -1301,13 +1612,14 @@ void App::composeSet() {
   if (screen_ == Screen::SetConfirm) {
     hdr("confirm", "relearn required");
     view_.hero = View::Hero::Warn;
-    copy(view_.hero_big, sizeof(view_.hero_big), "RELEARN REQUIRED");
+    copy(view_.hero_big, sizeof(view_.hero_big), "LOAD RELEARN REQUIRED");
     copy(view_.hero_sub, sizeof(view_.hero_sub),
          "Changing the profile invalidates both obstruction tables");
     listItem(0, "Empty-rack table", "armed -> stale", 2, false);
     listItem(1, "Loaded-rack table", "stale -> stale", 2, false);
     listItem(2, "Until relearn, trip is", "2.50 A ceiling only", 3, false);
-    view_.nitems = 3;
+    listItem(3, "Open/close marker calibration", "retained", 1, false);
+    view_.nitems = 4;
     ftr2("PRESS accept change", "HOLD keep previous");
     return;
   }

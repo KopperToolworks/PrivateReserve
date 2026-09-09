@@ -4,11 +4,14 @@
 #include "types.h"
 
 #include "bottle_key.h"
+#include "debounced_input.h"
+#include "rocker_control.h"
 
 class App {
  public:
   void begin(BottleKeySensor* key);
   void update();
+  void printInputDiagnostics() const;
   void handle(Cmd cmd, int32_t arg, const char* text = nullptr);
   void jump(Screen s) { go(s); }
   void compose();
@@ -31,6 +34,21 @@ class App {
         static_cast<uint8_t>((hist_head_ + kHistLen - hist_count_) % kHistLen);
     return static_cast<uint8_t>((start + i) % kHistLen);
   }
+#if defined(AS5600_UART_BRIDGE)
+  bool bridgeStreamRunning() const { return bridge_stream_running_; }
+  int8_t bridgeGraphCmd() const { return bridge_graph_cmd_; }
+  const uint16_t* bridgeStreamHist() const { return bridge_stream_hist_; }
+  uint8_t bridgeStreamHistCount() const { return bridge_stream_hist_count_; }
+  uint8_t bridgeStreamHistChronoIndex(uint8_t i) const {
+    const uint8_t start = static_cast<uint8_t>(
+        (bridge_stream_hist_head_ + kHistLen - bridge_stream_hist_count_) %
+        kHistLen);
+    return static_cast<uint8_t>((start + i) % kHistLen);
+  }
+  uint8_t bridgeStreamSnapStatus(uint8_t i) const {
+    return bridge_stream_snap_status_[bridgeStreamHistChronoIndex(i)];
+  }
+#endif
   BottleKeySensor* key() { return key_; }
   uint32_t displayRemainMs() const;
   const char* lastIgnore() const { return ignore_; }
@@ -57,8 +75,14 @@ class App {
   uint32_t last_press_ms = 0;
 
  private:
+  RockerControl rocker_control_;
+  DebouncedInput open_input_, close_input_;
+  uint32_t input_poll_count_ = 0;
+  uint32_t press_count_ = 0;
+  uint32_t hold_count_ = 0;
   void pollInputs();
-  void pollMomentary(bool down, bool& last, uint32_t& edge_ms,
+  bool calibrationBlockedByFault();
+  void pollMomentary(bool down, DebouncedInput& input,
                      uint32_t& down_ms, bool& hold_sent, bool revert_turn);
   void pollTriggers();
   void clearDiagInject();
@@ -80,6 +104,7 @@ class App {
   void updateCal();
   void updateLearn();
   void finishProbe(bool open_end);
+  uint8_t markerProbeNeed() const;
   void applyEdit(int32_t n);
   void acceptEdit();
   void saveSettings();
@@ -96,6 +121,17 @@ class App {
   void ftr2(const char* a, const char* b);
   void ftr3(const char* a, const char* b, const char* c);
   void pin(const char* parts, const char* lv);
+#if defined(AS5600_UART_BRIDGE)
+  void sendBridgeCmd(uint8_t idx);
+  void formatBridgeHero(char* out, size_t len) const;
+  void startBridgeStream(int8_t cmd_idx);
+  void pauseBridgeStream();
+  void clearBridgeGraph();
+  void updateBridgeStream();
+  void sampleBridgeDeltaStream();
+  void sendBridgeStreamSample();
+  void pushBridgeStreamHist(uint16_t value, uint8_t snap_status);
+#endif
   const char* actionWord() const;
   char actionClass() const;
   bool somBlocked() const;
@@ -110,6 +146,8 @@ class App {
   Screen cal_target_ = Screen::CalCurrentZero;
   MotorOwner owner_ = MotorOwner::Som;
   uint8_t cursor_ = 0;
+  bool shaft_target_set_ = false;
+  bool run_saved_mode_ = false;
   uint8_t scroll_ = 0;
   uint8_t prev_cursor_ = 0;
   Screen prev_screen_ = Screen::Status;
@@ -138,6 +176,10 @@ class App {
   int32_t jitter_min_ = 0;
   int32_t jitter_max_ = 0;
   uint32_t stage_t0_ = 0;
+  bool spring_pulse_running_ = false;
+  bool spring_test_ready_ = false;
+  int32_t spring_pulse_start_ = 0;
+  int64_t spring_pulse_delta_ = 0;
   uint8_t key_capture_ = 0;
   uint8_t learn_run_ = 0;
   Travel learn_dir_ = Travel::Close;
@@ -150,12 +192,10 @@ class App {
   bool last_open_rocker_ = false;
   bool last_close_rocker_ = false;
   BottleKeySensor::State last_key_ = BottleKeySensor::State::Unknown;
-  bool last_sw_ = false;
-  uint32_t sw_change_ms_ = 0;
+  DebouncedInput rotary_switch_;
   uint32_t sw_down_ms_ = 0;
   bool sw_hold_sent_ = false;
-  bool last_user_ = false;
-  uint32_t user_change_ms_ = 0;
+  DebouncedInput user_switch_;
   uint32_t user_down_ms_ = 0;
   bool user_hold_sent_ = false;
   uint32_t rocker_change_ms_ = 0;
@@ -168,6 +208,21 @@ class App {
   bool sim_key_on_ = false;
   BottleKeySensor::State sim_key_ = BottleKeySensor::State::Absent;
   bool jog_set_dirty_ = false;
+#if defined(AS5600_UART_BRIDGE)
+  uint8_t bridge_req_id_ = 0;
+  int8_t bridge_graph_cmd_ = -1;
+  bool bridge_stream_running_ = false;
+  bool bridge_stream_waiting_ = false;
+  uint32_t bridge_stream_next_ms_ = 0;
+  uint16_t bridge_stream_hist_[kHistLen] = {};
+  uint8_t bridge_stream_snap_status_[kHistLen] = {};
+  uint8_t bridge_stream_hist_head_ = 0;
+  uint8_t bridge_stream_hist_count_ = 0;
+  uint16_t bridge_stream_last_agc_ = 0;
+  uint16_t bridge_stream_last_raw_ = 0;
+  uint32_t bridge_delta_last_frame_ms_ = 0;
+  bool bridge_delta_have_last_ = false;
+#endif
 };
 
 extern App app;

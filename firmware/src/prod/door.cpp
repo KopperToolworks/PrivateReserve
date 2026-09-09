@@ -1,6 +1,9 @@
 #include "door.h"
 
 #include "config.h"
+#include "saved_limit_drive.h"
+#include "encoder_health.h"
+#include "travel_limit.h"
 
 #include <cmath>
 #include <esp_task_wdt.h>
@@ -74,29 +77,69 @@ bool Door::busOk() const {
   return enc_ && enc_->ok();
 }
 
+const char* Door::linkLabel() const {
+  return enc_ ? enc_->linkLabel() : "none";
+}
+
 const char* Door::magnetLabel() const {
   if (!busOk()) {
     return "unread";
   }
-  if (enc_->magnetTooWeak()) {
-    return "too weak";
+  if (!enc_->magnetDetected()) {
+    return "lost";
   }
   if (enc_->magnetTooStrong()) {
     return "too strong";
   }
-  if (enc_->magnetDetected()) {
-    return "detected";
+  if (enc_->magnetTooWeak()) {
+    return "too weak";
   }
-  return "lost";
+  return "detected";
 }
 
 uint8_t Door::agc() const {
   return enc_ ? enc_->agc() : 0;
 }
 
+uint16_t Door::magnitude() const {
+  return enc_ ? enc_->magnitude() : 0;
+}
+
 uint16_t Door::rawAngle() const {
   return enc_ ? enc_->rawAngle() : 0;
 }
+
+#if defined(AS5600_UART_BRIDGE)
+uint32_t Door::linkAgeMs() const {
+  return enc_ ? enc_->linkAgeMs() : UINT32_MAX;
+}
+
+uint32_t Door::streamFrameMs() const {
+  return enc_ ? enc_->streamFrameMs() : 0;
+}
+
+bool Door::bridgeBusy() const { return enc_ && enc_->bridgeBusy(); }
+
+bool Door::bridgeReplyReady() const {
+  return enc_ && enc_->bridgeReplyReady();
+}
+
+const as5600_link::BridgeReply& Door::bridgeReply() const {
+  static as5600_link::BridgeReply empty;
+  return enc_ ? enc_->bridgeReply() : empty;
+}
+
+void Door::clearBridgeReply() {
+  if (enc_) {
+    enc_->clearBridgeReply();
+  }
+}
+
+bool Door::sendBridgeCommand(as5600_link::BridgeCmd cmd, uint8_t req_id,
+                             uint16_t arg_ms) {
+  return enc_ && enc_->sendBridgeCommand(cmd, req_id, arg_ms);
+}
+#endif
 
 void Door::captureZero() {
   uint32_t sum = 0;
@@ -161,7 +204,10 @@ void Door::setPhase(DoorPhase p) {
 }
 
 void Door::latch(FaultId id) {
+  reverse_after_stop_ = rocker_motion_ = false;
+  spring_pulse_.stop();
   applyDuty(0);
+  shaft_jog_ = false;
   fault_ = id;
   last_event_ = id;
   setPhase(DoorPhase::Fault);
@@ -236,22 +282,34 @@ float Door::readAmps() {
 
 void Door::unwrap() {
   if (!enc_ || !enc_->update()) {
+    if (runToLimitActive()) {
+      // Limit-only motion can continue, but lost travel cannot be reconstructed.
+      trusted_ = false;
+      if (run_saved_) {
+        stopMotionKeepK1();
+        snprintf(hint_, sizeof(hint_), "encoder readings lost");
+      }
+      return;
+    }
     if (countJogActive()) {
       abortCountJog("encoder unread");
       return;
     }
     if (running() && !sensorFreeJog()) {
       latch(FaultId::SensorFault);
+      snprintf(hint_, sizeof(hint_), "encoder readings lost");
     }
     return;
   }
-  if (!magnetOk()) {
-    if (countJogActive()) {
-      abortCountJog("magnet lost");
-      return;
-    }
+  // Diagnostic position jogs require fresh readings, regardless of magnet flags.
+  const bool healthy = encoderMotionHealthy(
+      busOk(), enc_->magnetDetected(), enc_->magnetTooWeak(),
+      enc_->magnetTooStrong(), limit_bench_no_, running() && next_is_cal_);
+  if (!healthy && !encoder_diagnostics_ && !countJogActive() &&
+      !runToLimitActive()) {
     if (running() && !sensorFreeJog()) {
       latch(FaultId::SensorFault);
+      snprintf(hint_, sizeof(hint_), "magnet %s", magnetLabel());
     }
     return;
   }
@@ -271,12 +329,13 @@ void Door::unwrap() {
     }
     if (running() && !sensorFreeJog()) {
       latch(FaultId::SensorFault);
+      snprintf(hint_, sizeof(hint_), "encoder jump");
     }
     last_raw_ = raw;
     return;
   }
   const int dead = store.settings.as5600_jitter_counts;
-  if (duty_ == 0 && std::abs(d) <= dead) {
+  if (!encoder_diagnostics_ && duty_ == 0 && std::abs(d) <= dead) {
     d = 0;
   }
   last_delta_ = d;
@@ -291,11 +350,33 @@ void Door::unwrap() {
   }
 }
 
+void Door::setLimitBenchNo(bool on) {
+  if (limit_bench_no_ == on) {
+    return;
+  }
+  limit_bench_no_ = on;
+  const bool active_low = kLimitActiveLow || limit_bench_no_;
+  open_mark_ =
+      digitalRead(pins::kLimitUpper) == (active_low ? LOW : HIGH);
+  close_mark_ =
+      digitalRead(pins::kLimitLower) == (active_low ? LOW : HIGH);
+  open_n_ = 0;
+  close_n_ = 0;
+  open_pending_ = open_mark_;
+  close_pending_ = close_mark_;
+  if (phase_ == DoorPhase::Fault && fault_ == FaultId::LimitHit &&
+      !bothMarks()) {
+    fault_ = trusted_ ? FaultId::None : FaultId::PositionUnknown;
+    setPhase(DoorPhase::Idle);
+  }
+}
+
 void Door::debounceMarks() {
+  const bool active_low = kLimitActiveLow || limit_bench_no_;
   const bool raw_open =
-      digitalRead(pins::kLimitUpper) == (kLimitActiveLow ? LOW : HIGH);
+      digitalRead(pins::kLimitUpper) == (active_low ? LOW : HIGH);
   const bool raw_close =
-      digitalRead(pins::kLimitLower) == (kLimitActiveLow ? LOW : HIGH);
+      digitalRead(pins::kLimitLower) == (active_low ? LOW : HIGH);
   auto step = [](bool raw, bool& stable, bool& pending, uint8_t& n) {
     if (raw == stable) {
       n = 0;
@@ -322,6 +403,9 @@ void Door::enterBlank(Travel next) {
 }
 
 void Door::startMove(Travel dir, bool reverse) {
+  reverse_after_stop_ = rocker_motion_ = false;
+  spring_pulse_.stop();
+  shaft_jog_ = false;
   next_is_cal_ = false;
   next_is_jog_ = false;
   next_is_run_limit_ = false;
@@ -342,14 +426,63 @@ void Door::startMove(Travel dir, bool reverse) {
 void Door::requestOpen() { startMove(Travel::Open, running()); }
 void Door::requestClose() { startMove(Travel::Close, running()); }
 
+void Door::beginControlledStop(bool fast, bool reverse, Travel next) {
+  uint32_t duration = store.settings.move_decel_ms;
+  if (fast) duration /= 2;
+  if (phase_ == DoorPhase::RampDown) {
+    const uint32_t elapsed = phaseElapsedMs();
+    const uint32_t remaining = elapsed < stop_duration_ms_ ? stop_duration_ms_ - elapsed : 0;
+    if (remaining < duration) duration = remaining;
+  }
+  reverse_after_stop_ = reverse;
+  stop_next_ = next;
+  rocker_motion_ = true;
+  stop_start_duty_ = duty_;
+  stop_duration_ms_ = duration;
+  if (duty_ == 0 || duration == 0) {
+    if (reverse) {
+      startMove(next, false);
+      rocker_motion_ = true;
+    } else {
+      stopMotionKeepK1();
+    }
+    return;
+  }
+  setPhase(DoorPhase::RampDown);
+}
+
+void Door::requestControlledStop(bool fast) {
+  if (running()) beginControlledStop(fast, false, dir_);
+}
+
+void Door::requestRocker(Travel dir) {
+  if (phase_ == DoorPhase::Fault) return;
+  if (running()) {
+    if (commandDirection() == dir) requestControlledStop(true);
+    else beginControlledStop(false, true, dir);
+    return;
+  }
+  if ((dir == Travel::Open && openMark()) ||
+      (dir == Travel::Close && closeMark())) {
+    snprintf(hint_, sizeof(hint_), "at limit");
+    return;
+  }
+  startMove(dir, false);
+  rocker_motion_ = running();
+}
+
 void Door::cancel() { stopMotionKeepK1(); }
 
 void Door::stopMotionKeepK1() {
+  reverse_after_stop_ = rocker_motion_ = false;
+  spring_pulse_.stop();
   applyDuty(0);
+  shaft_control_.stop(counts_);
   jog_remaining_ms_ = 0;
   jog_remaining_counts_ = 0;
   jog_by_counts_ = false;
   next_is_jog_ = false;
+  shaft_jog_ = false;
   next_is_run_limit_ = false;
   if (phase_ != DoorPhase::Fault) {
     setPhase(DoorPhase::Idle);
@@ -498,19 +631,62 @@ void Door::queueJog(Travel dir, uint32_t step_ms, int32_t step_counts,
 }
 
 void Door::startJog(Travel dir) {
+  shaft_jog_ = false;
   queueJog(dir, jogStepMs(), 0, false);
 }
 
 bool Door::startJogCounts(Travel dir) {
-  if (!magnetOk()) {
-    snprintf(hint_, sizeof(hint_), "encoder not healthy");
+  shaft_jog_ = false;
+  if (!busOk()) {
+    snprintf(hint_, sizeof(hint_), "encoder unread");
     return false;
   }
   queueJog(dir, 0, jogStepCounts(), true);
   return true;
 }
 
+uint16_t Door::jogDuty() const {
+  return shaft_jog_ ? static_cast<uint16_t>((kPwmMaxDuty * 15u + 50u) / 100u)
+                    : store.settings.pwm_jog_duty;
+}
+
+bool Door::startShaftJog(int32_t detents) {
+  if (!encoder_diagnostics_ || detents == 0) return false;
+  if (!busOk()) {
+    if (shaftJogActive()) stopMotionKeepK1();
+    snprintf(hint_, sizeof(hint_), "encoder unread");
+    return false;
+  }
+  if (running() && !shaftJogActive()) {
+    snprintf(hint_, sizeof(hint_), "motor busy");
+    return false;
+  }
+  const bool active = shaftJogActive();
+  const Travel previous_dir = jogCommandDir();
+  if (!active) {
+    stopMotionKeepK1();
+    clearFaultForJog();
+  }
+  const int sign = shaft_control_.adjust(counts_, detents, active);
+  if (sign == 0) {
+    stopMotionKeepK1();
+    snprintf(hint_, sizeof(hint_), "at target");
+    return true;
+  }
+  const Travel dir = sign == ShaftJog::kCloseEncoderSign ? Travel::Close
+                                                       : Travel::Open;
+  shaft_jog_ = true;
+  hint_[0] = 0;
+  jog_by_counts_ = true;
+  next_is_jog_ = true;
+  next_is_cal_ = next_is_run_limit_ = false;
+  if (!active || previous_dir != dir) enterBlank(dir);
+  return true;
+}
+
 bool Door::startRunToLimit(Travel dir) {
+  run_saved_ = false;
+  shaft_jog_ = false;
   clearFaultForJog();
   last_event_ = FaultId::None;
   next_is_cal_ = false;
@@ -539,6 +715,49 @@ bool Door::startRunToLimit(Travel dir) {
   return true;
 }
 
+bool Door::startRunToSavedLimit(bool open) {
+  if (running()) {
+    snprintf(hint_, sizeof(hint_), "motor busy");
+    return false;
+  }
+  clearFaultForJog();
+  if (!trusted_ || !store.cal.open_marker_ok || !store.cal.close_marker_ok ||
+      store.cal.close_edge_counts == 0 || !busOk()) {
+    snprintf(hint_, sizeof(hint_), "calibrate position first");
+    return false;
+  }
+  const int64_t target = static_cast<int64_t>(origin_) +
+                         (open ? 0 : store.cal.close_edge_counts);
+  const int64_t delta = target - counts_;
+  if (delta >= -2 && delta <= 2) {
+    snprintf(hint_, sizeof(hint_), "already at saved limit");
+    return false;
+  }
+  const int sign = delta > 0 ? 1 : -1;
+  const Travel dir = sign == ShaftJog::kCloseEncoderSign ? Travel::Close : Travel::Open;
+  if (!startRunToLimit(dir)) return false;
+  run_saved_ = true;
+  saved_run_sign_ = sign;
+  shaft_control_.target = target;
+  hint_[0] = 0;
+  return true;
+}
+
+uint16_t Door::runLimitDuty(uint32_t now) {
+  if (!run_saved_) return store.settings.pwm_jog_duty;
+  const int64_t remaining = (shaft_control_.target - counts_) * saved_run_sign_;
+  const uint16_t cap = (kPwmMaxDuty * 15u + 50u) / 100u;
+  const uint16_t cruise = store.settings.pwm_jog_duty < cap
+                              ? store.settings.pwm_jog_duty : cap;
+  const uint16_t low = (kPwmMaxDuty * 5u + 50u) / 100u;
+  const uint16_t floor = low < cruise ? low : cruise;
+  const uint16_t accelerating = smoothDuty(now - phase_t_, store.settings.move_accel_ms,
+                                          floor, cruise);
+  const uint16_t decelerating = saved_deceleration_.limit(
+      remaining, std::fabs(rps_) * 4096.0f, store.settings.move_decel_ms, floor, cruise);
+  return accelerating < decelerating ? accelerating : decelerating;
+}
+
 void Door::startCreep(Travel dir) {
   if (phase_ == DoorPhase::Fault && fault_ != FaultId::PositionUnknown) {
     return;
@@ -550,12 +769,42 @@ void Door::startCreep(Travel dir) {
 }
 
 void Door::holdCreep() {
-  if (phase_ == DoorPhase::Idle || phase_ == DoorPhase::RelaySettle ||
+  if (phase_ == DoorPhase::Fault || phase_ == DoorPhase::Idle ||
+      phase_ == DoorPhase::RelaySettle ||
       phase_ == DoorPhase::PwmBlank || phase_ == DoorPhase::DecayWait) {
     return;
   }
   setPhase(DoorPhase::Calibrating);
-  applyDuty(store.settings.pwm_creep_duty);
+  applyDuty(calibrationDuty());
+}
+
+uint16_t Door::calibrationDuty() const {
+  return spring_pulse_.active ? kSpringTakeupDuty : store.settings.pwm_creep_duty;
+}
+
+bool Door::startSpringTakeup() {
+  spring_pulse_.reset();
+  if (!idle() || !trusted_ || !store.cal.direction_ok ||
+      store.derivedStepsPerInch() <= 0) {
+    snprintf(hint_, sizeof(hint_), "need idle, direction, markers, stroke");
+    return false;
+  }
+  if (!enc_ || !enc_->update() ||
+      !encoderMotionHealthy(busOk(), enc_->magnetDetected(),
+                            enc_->magnetTooWeak(), enc_->magnetTooStrong(),
+                            limit_bench_no_, true)) {
+    snprintf(hint_, sizeof(hint_), "encoder not ready");
+    return false;
+  }
+  if (openMark() || bothMarks()) {
+    snprintf(hint_, sizeof(hint_), "move clear of open marker first");
+    return false;
+  }
+  startCreep(Travel::Open);
+  if (!running()) return false;
+  spring_pulse_.begin();
+  hint_[0] = 0;
+  return true;
 }
 
 void Door::checkHardCurrent(uint32_t now) {
@@ -595,6 +844,11 @@ void Door::checkEnvelope(uint32_t now) {
         latch(FaultId::ObstructionWhileOpening);
         return;
       }
+      if (phase_ == DoorPhase::RampDown) {
+        // An obstruction while stopping must not restart a queued reversal.
+        latch(FaultId::LearnedObstructionClose);
+        return;
+      }
       if (reversed_this_chain_) {
         latch(FaultId::RepeatedObstructionClose);
         return;
@@ -629,12 +883,10 @@ void Door::checkTravelCap() {
   if (!trusted_ || !store.cal.open_marker_ok || !store.cal.close_marker_ok) {
     return;
   }
-  const int32_t cap = store.settings.travel_cap_counts;
-  if (dir_ == Travel::Open && position() < -cap) {
-    latch(FaultId::TravelLimitExceeded);
-  }
-  if (dir_ == Travel::Close &&
-      position() > store.cal.close_edge_counts + cap) {
+  if (travelLimitExceeded(position(), store.cal.close_edge_counts,
+                          store.settings.travel_cap_counts,
+                          dir_ == Travel::Open,
+                          phase_ == DoorPhase::Calibrating && !spring_pulse_.active)) {
     latch(FaultId::TravelLimitExceeded);
   }
 }
@@ -686,23 +938,51 @@ void Door::advance(uint32_t now, uint32_t dt) {
                                                        : s.relay_settle_ms;
       if (elapsed >= after) {
         if (next_is_jog_) {
+          if (shaft_jog_) {
+            const int sign = pending_dir_ == Travel::Close
+                                 ? ShaftJog::kCloseEncoderSign
+                                 : -ShaftJog::kCloseEncoderSign;
+            // Coasting during relay blanking may already have reached the target.
+            if ((shaft_control_.target - counts_) * sign <= 2) {
+              stopMotionKeepK1();
+              snprintf(hint_, sizeof(hint_), "at target");
+              break;
+            }
+            shaft_control_.begin(counts_, sign, now);
+          } else if (jog_by_counts_) {
+            count_control_.begin(counts_, now);
+          }
           last_delta_ = 0;
           stall_t_ = now;
           stall_pos_ = counts_;
           pwm_on_ms_ = 0;
           setPhase(DoorPhase::Jog);
-          applyDuty(s.pwm_jog_duty);
+          applyDuty(jogDuty());
           break;
         }
         if (next_is_run_limit_) {
+          if (run_saved_) {
+            if ((shaft_control_.target - counts_) * saved_run_sign_ <= 2) {
+              stopMotionKeepK1();
+              snprintf(hint_, sizeof(hint_), "saved limit reached");
+              break;
+            }
+            shaft_control_.begin(counts_, saved_run_sign_, now, 30000,
+                                 store.settings.move_accel_ms);
+            saved_deceleration_.reset();
+            rps_ = 0;
+            rps_acc_ = 0;
+            rps_t_ = now;
+          }
           pwm_on_ms_ = 0;
           setPhase(DoorPhase::RunLimit);
-          applyDuty(s.pwm_jog_duty);
+          applyDuty(runLimitDuty(now));
           break;
         }
         if (next_is_cal_) {
           setPhase(DoorPhase::Calibrating);
-          applyDuty(s.pwm_creep_duty);
+          spring_pulse_.expired(now);  // Start pulse clock after relay settling.
+          applyDuty(calibrationDuty());
           pwm_on_ms_ = 0;
           stall_t_ = now;
           stall_pos_ = counts_;
@@ -732,12 +1012,17 @@ void Door::advance(uint32_t now, uint32_t dt) {
 
     case DoorPhase::RampDown: {
       const uint16_t d =
-          smoothDuty(elapsed, s.move_decel_ms, s.pwm_max_duty, 0);
+          smoothDuty(elapsed, stop_duration_ms_, stop_start_duty_, 0);
       applyDuty(d);
-      if (elapsed >= s.move_decel_ms) {
+      if (elapsed >= stop_duration_ms_) {
         applyDuty(0);
-        setPhase(DoorPhase::Idle);
-        reversed_this_chain_ = false;
+        if (reverse_after_stop_) {
+          const Travel next = stop_next_;
+          startMove(next, false); // Current decay, blanking, K1 settle, acceleration.
+          rocker_motion_ = true;
+        } else {
+          stopMotionKeepK1();
+        }
       }
       break;
     }
@@ -783,20 +1068,34 @@ void Door::advance(uint32_t now, uint32_t dt) {
       break;
 
     case DoorPhase::Jog:
-      if (jog_by_counts_) {
-        int32_t progress = last_delta_;
-        if (dir_ == Travel::Open) {
-          progress = -progress;
-        }
-        if (progress < 0) {
-          progress = 0;
-        }
-        if (jog_remaining_counts_ <= progress) {
+      if (shaft_jog_) {
+        const auto result = shaft_control_.update(counts_, now);
+        if (result != ShaftJog::Result::Moving) {
+          const char* reason = result == ShaftJog::Result::Reached ? "at target" :
+              result == ShaftJog::Result::WrongDirection ? "wrong direction" :
+              result == ShaftJog::Result::Stalled ? "no encoder progress" : "jog time limit";
           stopMotionKeepK1();
+          snprintf(hint_, sizeof(hint_), "%s", reason);
           break;
         }
-        jog_remaining_counts_ -= progress;
-        applyDuty(s.pwm_jog_duty);
+        applyDuty(jogDuty());
+        pwm_on_ms_ += dt;
+        break;
+      }
+      if (jog_by_counts_) {
+        const int64_t progress = count_control_.advance(counts_, now);
+        if (jog_remaining_counts_ <= progress) {
+          stopMotionKeepK1();
+          snprintf(hint_, sizeof(hint_), "step complete");
+          break;
+        }
+        if (count_control_.stalled(now) || count_control_.timedOut(now)) {
+          abortCountJog(count_control_.stalled(now) ? "no encoder progress"
+                                                   : "jog time limit");
+          break;
+        }
+        jog_remaining_counts_ -= static_cast<int32_t>(progress);
+        applyDuty(jogDuty());
         pwm_on_ms_ += dt;
         break;
       }
@@ -805,17 +1104,33 @@ void Door::advance(uint32_t now, uint32_t dt) {
         break;
       }
       jog_remaining_ms_ -= dt;
-      applyDuty(s.pwm_jog_duty);
+      applyDuty(jogDuty());
       pwm_on_ms_ += dt;
       break;
 
     case DoorPhase::RunLimit:
-      applyDuty(s.pwm_jog_duty);
+      if (run_saved_) {
+        const auto result = shaft_control_.update(counts_, now);
+        if (result != ShaftJog::Result::Moving) {
+          const char* reason = result == ShaftJog::Result::Reached ? "saved limit reached" :
+              result == ShaftJog::Result::WrongDirection ? "wrong direction" :
+              result == ShaftJog::Result::Stalled ? "no encoder progress" : "run time limit";
+          stopMotionKeepK1();
+          snprintf(hint_, sizeof(hint_), "%s", reason);
+          break;
+        }
+      }
+      applyDuty(runLimitDuty(now));
       pwm_on_ms_ += dt;
       break;
 
     case DoorPhase::Calibrating:
-      applyDuty(s.pwm_creep_duty);
+      if (spring_pulse_.expired(now)) {
+        stopMotionKeepK1();
+        snprintf(hint_, sizeof(hint_), "pulse complete - measure spring flex");
+        break;
+      }
+      applyDuty(calibrationDuty());
       pwm_on_ms_ += kControlLoopMs;
       break;
 
@@ -823,8 +1138,9 @@ void Door::advance(uint32_t now, uint32_t dt) {
       break;
   }
 
-  if (running() && phase_ != DoorPhase::Jog &&
-      phase_ != DoorPhase::Calibrating &&
+  // Jog sequences have their own limits. Include relay blanking and settling
+  // in this exclusion so a previous normal move's timer cannot stop a jog.
+  if (running() && !next_is_jog_ && phase_ != DoorPhase::Jog &&
       now - move_t0_ > s.move_timeout_ms && move_t0_ != 0) {
     latch(FaultId::MoveTimeout);
   }
@@ -841,7 +1157,7 @@ void Door::update() {
   if (dt > 200) {
     dt = 200;
   }
-  if (sensorFreeJog() || runToLimitActive()) {
+  if (sensorFreeJog()) {
     skip_enc_ = true;
   } else if (skip_enc_) {
     if (enc_ && enc_->update()) {
@@ -870,6 +1186,24 @@ void Door::update() {
     }
   }
 
+  // Also check while blanking/settling, before the first powered pulse tick.
+  if (rocker_motion_) {
+    const Travel moving = (phase_ == DoorPhase::DecayWait ||
+                           phase_ == DoorPhase::PwmBlank ||
+                           phase_ == DoorPhase::RelaySettle) ? pending_dir_ : dir_;
+    if ((moving == Travel::Open && openMark()) ||
+        (moving == Travel::Close && closeMark())) {
+      stopMotionKeepK1();
+      snprintf(hint_, sizeof(hint_), "physical limit reached");
+      return;
+    }
+  }
+  if (spring_pulse_.active && openMark()) {
+    stopMotionKeepK1();
+    snprintf(hint_, sizeof(hint_), "pulse interrupted by open marker");
+    return;
+  }
+
   if (running() && !sensorFreeJog() && phase_ != DoorPhase::DecayWait &&
       phase_ != DoorPhase::PwmBlank && phase_ != DoorPhase::RelaySettle) {
     checkHardCurrent(millis());
@@ -881,6 +1215,7 @@ void Door::update() {
       const bool dest_close = dir_ == Travel::Close && closeMark();
       if (dest_open || dest_close) {
         stopMotionKeepK1();
+        snprintf(hint_, sizeof(hint_), "physical limit reached");
         return;
       }
     } else {
@@ -901,7 +1236,8 @@ void Door::update() {
 
       const bool dest_open = dir_ == Travel::Open && openMark();
       const bool dest_close = dir_ == Travel::Close && closeMark();
-      if (phase_ != DoorPhase::Calibrating && phase_ != DoorPhase::Jog) {
+      if (phase_ != DoorPhase::Calibrating && phase_ != DoorPhase::Jog &&
+          phase_ != DoorPhase::RampDown) {
       if (dest_open && !inCreepOrSnug()) {
         if (trusted_ && store.cal.open_marker_ok && !resync_done_) {
           const int32_t drift = position() - 0;

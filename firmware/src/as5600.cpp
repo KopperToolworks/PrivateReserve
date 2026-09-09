@@ -1,20 +1,231 @@
 #include "as5600.h"
 
+#if defined(AS5600_UART_BRIDGE)
+#include "as5600_link.h"
+#else
 #include <Wire.h>
+#endif
 
 namespace {
 
+#if !defined(AS5600_UART_BRIDGE)
 constexpr uint8_t kRegStatus = 0x0B;
 constexpr uint8_t kRegRawAngle = 0x0C;
 constexpr uint8_t kRegAgc = 0x1A;
 constexpr uint8_t kRegMagnitude = 0x1B;
+#endif
+
+#if defined(AS5600_UART_BRIDGE)
+enum class RxMode : uint8_t { Hunt, Stream, Reply };
+#endif
 
 }  // namespace
+
+#if defined(AS5600_UART_BRIDGE)
+
+void As5600Sensor::applyStreamSample(uint16_t raw, uint8_t status, uint8_t agc,
+                                     uint16_t magnitude) {
+  raw_angle_ = raw;
+  status_ = status;
+  agc_ = agc;
+  magnitude_ = magnitude;
+  status_ok_ = true;
+  ok_ = true;
+  last_frame_ms_ = millis();
+}
+
+void As5600Sensor::applyBridgeReply(const as5600_link::BridgeReply& reply) {
+  if (!bridge_pending_ || reply.req_id != bridge_req_id_) {
+    return;
+  }
+  bridge_reply_ = reply;
+  bridge_reply_.valid = true;
+  bridge_reply_.rtt_ms = millis() - bridge_sent_ms_;
+  bridge_pending_ = false;
+}
+
+void As5600Sensor::begin(uint8_t rx_pin, uint8_t tx_pin, uint32_t baud) {
+  static HardwareSerial bridge_serial(1);
+  uart_ = &bridge_serial;
+  uart_->begin(baud, SERIAL_8N1, rx_pin, tx_pin);
+  ok_ = false;
+  status_ok_ = false;
+  raw_angle_ = 0;
+  status_ = 0;
+  agc_ = 0;
+  magnitude_ = 0;
+  last_frame_ms_ = 0;
+  rx_mode_ = static_cast<uint8_t>(RxMode::Hunt);
+  rx_len_ = 0;
+  rx_last_byte_ms_ = 0;
+  bridge_pending_ = false;
+  bridge_req_id_ = 0;
+  bridge_sent_ms_ = 0;
+  bridge_reply_ = {};
+}
+
+void As5600Sensor::pollUart() {
+  if (!uart_) {
+    ok_ = false;
+    return;
+  }
+  if (rx_len_ > 0 && rx_last_byte_ms_ != 0 &&
+      (millis() - rx_last_byte_ms_) > 50) {
+    rx_len_ = 0;
+    rx_mode_ = static_cast<uint8_t>(RxMode::Hunt);
+  }
+
+  while (uart_->available() > 0) {
+    const int value = uart_->read();
+    if (value < 0) break;
+    const uint8_t b = static_cast<uint8_t>(value);
+    rx_last_byte_ms_ = millis();
+    RxMode rx = static_cast<RxMode>(rx_mode_);
+
+    if (rx == RxMode::Hunt) {
+      if (b != as5600_link::kSync0) {
+        continue;
+      }
+      rx_buf_[0] = b;
+      rx_len_ = 1;
+      rx_mode_ = static_cast<uint8_t>(RxMode::Stream);
+      continue;
+    }
+
+    if (rx_len_ == 1) {
+      if (b == as5600_link::kSync1) {
+        rx_buf_[1] = b;
+        rx_len_ = 2;
+        rx_mode_ = static_cast<uint8_t>(RxMode::Stream);
+        continue;
+      }
+      if (b == as5600_link::kReplySync1) {
+        rx_buf_[1] = b;
+        rx_len_ = 2;
+        rx_mode_ = static_cast<uint8_t>(RxMode::Reply);
+        continue;
+      }
+      rx_len_ = (b == as5600_link::kSync0) ? 1 : 0;
+      rx_mode_ = static_cast<uint8_t>(RxMode::Hunt);
+      if (rx_len_ == 1) {
+        rx_buf_[0] = as5600_link::kSync0;
+      }
+      continue;
+    }
+
+    rx_buf_[rx_len_++] = b;
+    rx = static_cast<RxMode>(rx_mode_);
+
+    if (rx == RxMode::Stream) {
+      if (rx_len_ < as5600_link::kFrameLen) {
+        continue;
+      }
+      rx_len_ = 0;
+      rx_mode_ = static_cast<uint8_t>(RxMode::Hunt);
+
+      as5600_link::Frame frame;
+      if (!as5600_link::decode(rx_buf_, &frame)) {
+        continue;
+      }
+      applyStreamSample(frame.raw, frame.status, frame.agc, frame.magnitude);
+      continue;
+    }
+
+    const uint8_t need = as5600_link::replyFrameLen(rx_buf_, rx_len_);
+    if (need == 0) {
+      if (rx_len_ >= 5) {
+        rx_len_ = 0;
+        rx_mode_ = static_cast<uint8_t>(RxMode::Hunt);
+      }
+      continue;
+    }
+    if (rx_len_ < need) {
+      continue;
+    }
+
+    as5600_link::BridgeReply reply;
+    if (as5600_link::decodeReply(rx_buf_, need, &reply)) {
+      applyBridgeReply(reply);
+    }
+    rx_len_ = 0;
+    rx_mode_ = static_cast<uint8_t>(RxMode::Hunt);
+  }
+
+  if (bridge_pending_ &&
+      (millis() - bridge_sent_ms_) > as5600_link::kCmdTimeoutMs) {
+    bridge_reply_.valid = true;
+    bridge_reply_.type = as5600_link::kReplyNack;
+    bridge_reply_.nack_code = 0xFF;
+    bridge_reply_.req_id = bridge_req_id_;
+    bridge_reply_.rtt_ms = millis() - bridge_sent_ms_;
+    bridge_pending_ = false;
+  }
+
+  if (ok_ && (millis() - last_frame_ms_) > as5600_link::kStaleMs) {
+    ok_ = false;
+    status_ok_ = false;
+  }
+}
+
+bool As5600Sensor::update() {
+  pollUart();
+  return ok_;
+}
+
+uint32_t As5600Sensor::linkAgeMs() const {
+  if (last_frame_ms_ == 0) {
+    return UINT32_MAX;
+  }
+  return millis() - last_frame_ms_;
+}
+
+bool As5600Sensor::bridgeBusy() const { return bridge_pending_; }
+
+bool As5600Sensor::bridgeReplyReady() const {
+  return bridge_reply_.valid && !bridge_pending_;
+}
+
+const as5600_link::BridgeReply& As5600Sensor::bridgeReply() const {
+  return bridge_reply_;
+}
+
+void As5600Sensor::clearBridgeReply() { bridge_reply_ = {}; }
+
+bool As5600Sensor::sendBridgeCommand(as5600_link::BridgeCmd cmd, uint8_t req_id,
+                                     uint16_t arg_ms) {
+  if (!uart_ || bridge_pending_) {
+    return false;
+  }
+  char line[32];
+  switch (cmd) {
+    case as5600_link::BridgeCmd::Ping:
+      snprintf(line, sizeof(line), "PING %u\n", req_id);
+      break;
+    case as5600_link::BridgeCmd::Snap:
+      snprintf(line, sizeof(line), "SNAP %u\n", req_id);
+      break;
+    case as5600_link::BridgeCmd::Jitter:
+      snprintf(line, sizeof(line), "JITTER %u %u\n", req_id, arg_ms);
+      break;
+    case as5600_link::BridgeCmd::Scan:
+      snprintf(line, sizeof(line), "SCAN %u\n", req_id);
+      break;
+    default:
+      return false;
+  }
+  bridge_reply_ = {};
+  bridge_req_id_ = req_id;
+  bridge_sent_ms_ = millis();
+  bridge_pending_ = true;
+  uart_->print(line);
+  return true;
+}
+
+#else
 
 bool As5600Sensor::readRegisters(uint8_t reg, uint8_t* buf, uint8_t len) {
   Wire.beginTransmission(addr_);
   Wire.write(reg);
-  // Prefer STOP then restart — some AS5600 modules NACK repeated-start.
   if (Wire.endTransmission(true) != 0) {
     return false;
   }
@@ -31,8 +242,8 @@ bool As5600Sensor::readRegisters(uint8_t reg, uint8_t* buf, uint8_t len) {
 void As5600Sensor::begin(uint8_t sda, uint8_t scl, uint8_t addr) {
   addr_ = addr;
   Wire.begin(sda, scl);
-  Wire.setClock(100000);  // 100 kHz is more tolerant on jumper-wire benches
-  Wire.setTimeOut(10);    // default 50 ms; a NACK must not stall the motor loop
+  Wire.setClock(100000);
+  Wire.setTimeOut(10);
   ok_ = false;
   status_ok_ = false;
   raw_angle_ = 0;
@@ -55,8 +266,6 @@ bool As5600Sensor::update() {
   raw_angle_ = static_cast<uint16_t>(((head[1] & 0x0F) << 8) | head[2]);
   ok_ = true;
 
-  // AGC / magnitude are display-only. Skip most ticks so a weak bus cannot
-  // double the I²C cost (and timeout) of every control loop.
   if ((++field_div_ & 0x0F) == 0) {
     uint8_t field[3];
     if (readRegisters(kRegAgc, field, 3)) {
@@ -67,3 +276,5 @@ bool As5600Sensor::update() {
 
   return true;
 }
+
+#endif
