@@ -57,7 +57,8 @@ constexpr uint8_t kLimitDebounceCount = 3;
 
 // --- Trigger / relay ---
 constexpr bool kTriggerActiveLow = true;
-constexpr bool kDirectionRelayOpenHigh = true;
+// Installed motor wiring: relay LOW opens, HIGH closes (before direction_invert).
+constexpr bool kDirectionRelayOpenHigh = false;
 constexpr bool kRotarySwitchActiveLow = true;
 constexpr uint32_t kRelaySettleMs = 25;
 constexpr uint32_t kPwmBlankBeforeDirMs = 100;
@@ -77,6 +78,10 @@ constexpr uint32_t kMoveCruiseMs = 6000;
 constexpr uint32_t kMoveRampDownMs = 3000;
 constexpr uint16_t kMoveCruiseDuty = 512;  // ~50% of 10-bit max (1023)
 
+// Belt spring take-up test (docs/Spring_Belt_Coupling.md): ~25% duty step.
+constexpr uint16_t kSpringWindupDuty = 256;
+constexpr uint32_t kSpringWindupPulseMs = 1500;
+
 // --- Current sensor (Hall module OUT -> divider -> ADC GPIO2) ---
 // ACS712-05B: 185 mV/A, 10k/20k divider. Bench and production use this module.
 constexpr float kAcs712ModuleZeroVolts = 2.50f;
@@ -92,7 +97,8 @@ constexpr float kOvercurrentTripAmps = 2.5f;
 constexpr uint32_t kOvercurrentHoldMs = 150;
 
 // --- Safety ---
-constexpr uint32_t kMotionWatchdogMs = 500;
+constexpr uint32_t kMotionWatchdogMs = 200;
+constexpr uint32_t kCalibrationMotionWatchdogMs = 500;
 constexpr uint16_t kMotionMinDuty = 64;  // ~6% of 10-bit max
 constexpr int32_t kMinPositionProgressCounts = 5;
 

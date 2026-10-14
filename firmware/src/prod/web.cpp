@@ -4,15 +4,17 @@
 #include "docs_qr.h"
 #include "door.h"
 #include "store.h"
+#include "motion_trace.h"
+#include "motion_trace_page.h"
 
 #include "config.h"
+#include "fw_build.h"
 
 #include <WebServer.h>
 #include <WiFi.h>
 #include <cstdarg>
 #include <cmath>
 #include <cstring>
-#include <esp_task_wdt.h>
 
 namespace {
 WebServer server(80);
@@ -20,15 +22,12 @@ char json[12288];
 
 void jsonEsc(char* dst, size_t n, const char* s) {
   size_t o = 0;
-  if (!s || n == 0) {
-    if (n) {
-      dst[0] = 0;
-    }
+  if (!s) {
+    dst[0] = 0;
     return;
   }
-  const size_t lim = strnlen(s, 128);
-  for (size_t i = 0; i < lim && o + 2 < n; ++i) {
-    const unsigned char c = static_cast<unsigned char>(s[i]);
+  while (*s && o + 2 < n) {
+    const unsigned char c = static_cast<unsigned char>(*s++);
     if (c < 0x20) {
       continue;
     }
@@ -70,12 +69,7 @@ float jsonNum(float v) {
 }
 
 void buildState() {
-  esp_task_wdt_reset();
   const View& v = app.view();
-  const uint8_t ntiles = v.ntiles > 4 ? 4 : v.ntiles;
-  const uint8_t nrows = v.nrows > 6 ? 6 : v.nrows;
-  const uint8_t nitems = v.nitems > 14 ? 14 : v.nitems;
-  const uint8_t nftr = v.nftr > 3 ? 3 : v.nftr;
   char* p = json;
   const char* end = json + sizeof(json);
   json[0] = 0;
@@ -110,9 +104,10 @@ void buildState() {
           app.displayOn() ? "true" : "false", ig,
           v.fault_knob ? "true" : "false",
           v.tile_cols ? v.tile_cols : 4u);
+  appendf(p, end, ",\"fwBuild\":\"%s\"", kFwBuildStamp);
 
   append(p, end, ",\"tiles\":[");
-  for (uint8_t i = 0; i < ntiles; ++i) {
+  for (uint8_t i = 0; i < v.ntiles; ++i) {
     if (i) {
       append(p, end, ",");
     }
@@ -124,7 +119,7 @@ void buildState() {
             k, val, g, v.tiles[i].pip, v.tiles[i].sel ? "true" : "false");
   }
   append(p, end, "],\"rows\":[");
-  for (uint8_t i = 0; i < nrows; ++i) {
+  for (uint8_t i = 0; i < v.nrows; ++i) {
     if (i) {
       append(p, end, ",");
     }
@@ -135,7 +130,7 @@ void buildState() {
             v.rows[i].dim, v.rows[i].sel ? "true" : "false");
   }
   append(p, end, "],\"items\":[");
-  for (uint8_t i = 0; i < nitems; ++i) {
+  for (uint8_t i = 0; i < v.nitems; ++i) {
     if (i) {
       append(p, end, ",");
     }
@@ -146,7 +141,7 @@ void buildState() {
             v.items[i].pip, v.items[i].sel ? "true" : "false");
   }
   append(p, end, "],\"ftr\":[");
-  for (uint8_t i = 0; i < nftr; ++i) {
+  for (uint8_t i = 0; i < v.nftr; ++i) {
     if (i) {
       append(p, end, ",");
     }
@@ -186,6 +181,18 @@ void buildState() {
       append(p, end, ",");
     }
     appendf(p, end, "%u", app.ampHist()[app.histChronoIndex(i)]);
+  }
+  append(p, end, "]");
+
+  appendf(p, end, ",\"showPace\":%s,\"pacePts\":[",
+          v.show_pace_graph ? "true" : "false");
+  if (v.show_pace_graph) {
+    for (uint8_t i = 0; i < v.pace_n; ++i) {
+      if (i) {
+        append(p, end, ",");
+      }
+      appendf(p, end, "[%u,%u]", v.pace_x[i], v.pace_y[i]);
+    }
   }
   append(p, end, "]");
 
@@ -328,7 +335,7 @@ nav a.on{color:var(--text);font-weight:600}
 .trip{position:absolute;top:-2px;bottom:-2px;width:1px;background:var(--fault)}
 .c-ok{color:var(--ok)}.c-move{color:var(--move)}.c-fault{color:var(--fault)}
 .entry{display:flex;gap:6px;align-items:center}
-.field{border:1px solid var(--accent);padding:2px 8px;font-size:20px;font-weight:700}
+.field{border:1px solid var(--accent);padding:2px 8px;font-size:20px;font-weight:700;min-width:11ch;box-sizing:border-box}
 .rng{height:6px;background:#1e242b;border-radius:3px;position:relative}
 .rng .ef{position:absolute;top:0;bottom:0;left:0;background:var(--accent)}
 .warnline{font-size:9px;color:#cbb083;background:#2a2211;border:1px solid var(--move);border-radius:4px;padding:4px 6px}
@@ -352,6 +359,7 @@ constexpr char kPage[] PROGMEM = R"HTML(
 <a data-n="set">Settings</a>
 <a data-n="docs">Docs</a>
 </nav>
+<div class="weblink"><a href="/motion">Motion recording</a></div>
 <div class="stage">
 <div class="bezel"><div class="frame"><div class="screen" id="s"></div></div></div>
 <div class="keys" role="group" aria-label="Knob">
@@ -491,6 +499,15 @@ function render(st){
   }
   const pin=st.showPin?`<div class="pinbar"><b>${st.pin}</b><span class="lv">${st.pinlv}</span></div>`:'';
   const ftr=st.ftr&&st.ftr.length?`<div class="ftr">${st.ftr.map(f=>`<span>${f}</span>`).join('')}</div>`:'';
+  let pace='';
+  if(st.showPace&&st.pacePts&&st.pacePts.length>1){
+    const w=304,h=50;
+    const pts=st.pacePts.map((p,i)=>{
+      const x=2+p[0]*(w-4)/255,y=h-3-p[1]*(h-6)/255;
+      return x+','+y;
+    }).join(' ');
+    pace=`<svg width="${w}" height="${h}" style="background:#14181d"><polyline points="${pts}" fill="none" stroke="#5aa9e6" stroke-width="1.5"/></svg>`;
+  }
   const g=st.graph?graph(st):'';
   const wifi=st.wifiForm?`<div class="weblink"><a href="/wifi">Set SSID and password</a></div>`:'';
   const qr=st.qr?`<div class="qrrow">${qrSvg(st.qrBits,st.qrN)}<div class="qrtext">
@@ -500,7 +517,7 @@ function render(st){
     <div class="note">source and docs</div>
   </div></div>`:'';
   S.innerHTML=`<div class="hdr"><div>${st.mode}</div><div class="net"><span class="dot ${st.ap?'ap':''}"></span>${st.net}</div></div>
-    ${hero}${entry}${prog}${g}${travel}${ampspark}${tiles}${items}${rows}${wifi}${qr}${pin}${ftr}`;
+    ${hero}${entry}${prog}${pace}${g}${travel}${ampspark}${tiles}${items}${rows}${wifi}${qr}${pin}${ftr}`;
 }
 async function tick(){
   try{
@@ -524,13 +541,46 @@ if(window.visualViewport){visualViewport.addEventListener('resize',fit);visualVi
 </script></body></html>
 )HTML";
 
+void handleMotionStatus() {
+  char b[240];
+  snprintf(b, sizeof(b), "{\"state\":\"%s\",\"samples\":%u,\"reason\":\"%s\",\"moving\":%s,\"build\":\"%s\"}",
+      motionTrace.label(), unsigned(motionTrace.size()), motionTrace.reason(),
+      door.running() ? "true" : "false", kFwBuildStamp);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", b);
+}
+void handleMotionCsv() {
+  // Sending the capture may block the web handler; only export while stopped.
+  if (door.running() || motionTrace.state() != MotionTrace::State::Frozen) {
+    server.send(409, "text/plain", "Wait for the motor to stop and the recording to freeze."); return;
+  }
+  server.sendHeader("Cache-Control", "no-store");
+  server.sendHeader("Content-Disposition", "attachment; filename=motion.csv");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/csv", "");
+  char b[256];
+  snprintf(b, sizeof(b), "# build=%s; sample_interval_ms=20; PWM_range=0..1023; counts=unreferenced_unwrapped_pulley\n# end=%s; flags: OPEN=1 CLOSE=2 encoder_healthy=4 reference_known=8 speed_valid=16 bench_or_forced=32\n",
+           kFwBuildStamp, motionTrace.reason());
+  server.sendContent(b);
+  server.sendContent("time_ms,encoder_counts,counts_per_second,current_amps,pwm,phase,fault,direction,flags\n");
+  for (size_t i = 0; i < motionTrace.size(); ++i) {
+    const auto& r = motionTrace.sample(i);
+    snprintf(b, sizeof(b), "%lu,%ld,%.3f,%.4f,%u,%s,%s,%s,%u\n",
+        static_cast<unsigned long>(r.ms), static_cast<long>(r.counts), r.counts_per_second,
+        r.amps, r.pwm, phaseName(static_cast<DoorPhase>(r.phase)),
+        faultName(static_cast<FaultId>(r.fault)),
+        static_cast<Travel>(r.direction) == Travel::Open ? "OPEN" : "CLOSE", r.flags);
+    server.sendContent(b);
+  }
+  server.sendContent("");
+}
+
 void handleRoot() { server.send_P(200, "text/html", kPage); }
 void handleCss() { server.send_P(200, "text/css", kCss); }
 void handleState() {
-  esp_task_wdt_reset();
+  app.compose();
   buildState();
   server.send(200, "application/json", json);
-  esp_task_wdt_reset();
 }
 
 void copyWifi(char* live, char* pend, size_t n, const String& v) {
@@ -727,7 +777,6 @@ void handleScan() {
 }
 
 void handleCmd() {
-  esp_task_wdt_reset();
   const String c = server.arg("c");
   const int n = server.arg("n").toInt();
   const String v = server.arg("v");
@@ -774,11 +823,23 @@ void handleCmd() {
   }
   app.compose();
   server.send(200, "text/plain", "ok");
-  esp_task_wdt_reset();
 }
 }  // namespace
 
 void webBegin() {
+  if (!store.networking_active) return;
+  server.on("/motion", [] { server.send_P(200, "text/html", kMotionTracePage); });
+  server.on("/api/motion/status", HTTP_GET, handleMotionStatus);
+  server.on("/api/motion.csv", HTTP_GET, handleMotionCsv);
+  server.on("/api/motion/arm", HTTP_POST, [] {
+    if (door.running() || motionTrace.state() == MotionTrace::State::Recording) {
+      server.send(409, "text/plain", "Wait for the motor and recording to stop before arming."); return;
+    }
+    motionTrace.arm(); server.send(200, "text/plain", "armed");
+  });
+  server.on("/api/motion/freeze", HTTP_POST, [] {
+    motionTrace.freeze(); server.send(200, "text/plain", "recording frozen; motor unchanged");
+  });
   server.on("/", handleRoot);
   server.on("/screen.css", handleCss);
   server.on("/wifi", handleWifiPage);
@@ -791,4 +852,4 @@ void webBegin() {
   server.begin();
 }
 
-void webLoop() { server.handleClient(); }
+void webLoop() { if (store.networking_active) server.handleClient(); }

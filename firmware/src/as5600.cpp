@@ -2,6 +2,10 @@
 
 #if defined(AS5600_UART_BRIDGE)
 #include "as5600_link.h"
+#include "soc/uart_struct.h"
+#include "soc/gpio_struct.h"
+#include "soc/gpio_sig_map.h"
+#include "soc/io_mux_reg.h"
 #else
 #include <Wire.h>
 #endif
@@ -36,8 +40,10 @@ void As5600Sensor::applyStreamSample(uint16_t raw, uint8_t status, uint8_t agc,
 
 void As5600Sensor::applyBridgeReply(const as5600_link::BridgeReply& reply) {
   if (!bridge_pending_ || reply.req_id != bridge_req_id_) {
+    ++diag_.ignored;
     return;
   }
+  ++diag_.matched;
   bridge_reply_ = reply;
   bridge_reply_.valid = true;
   bridge_reply_.rtt_ms = millis() - bridge_sent_ms_;
@@ -48,6 +54,10 @@ void As5600Sensor::begin(uint8_t rx_pin, uint8_t tx_pin, uint32_t baud) {
   static HardwareSerial bridge_serial(1);
   uart_ = &bridge_serial;
   uart_->begin(baud, SERIAL_8N1, rx_pin, tx_pin);
+  diag_ = {};
+  diag_.rx_pin = rx_pin;
+  diag_.tx_pin = tx_pin;
+  diag_.baud = baud;
   ok_ = false;
   status_ok_ = false;
   raw_angle_ = 0;
@@ -69,16 +79,33 @@ void As5600Sensor::pollUart() {
     ok_ = false;
     return;
   }
+#if !defined(TDISPLAY_S3_PROD)
+  // Legacy bench shortcut. Production USB input belongs to its command parser;
+  // consuming even one byte here corrupts line-oriented trace commands.
+  if (Serial && Serial.available()) {
+    const int command = Serial.read();
+    if (command == 'p' && !bridge_pending_) {
+      sendBridgeCommand(as5600_link::BridgeCmd::Ping, 250);
+    }
+
+  }
+#endif
+
   if (rx_len_ > 0 && rx_last_byte_ms_ != 0 &&
       (millis() - rx_last_byte_ms_) > 50) {
     rx_len_ = 0;
     rx_mode_ = static_cast<uint8_t>(RxMode::Hunt);
+    ++diag_.partial;
   }
 
   while (uart_->available() > 0) {
     const int value = uart_->read();
     if (value < 0) break;
     const uint8_t b = static_cast<uint8_t>(value);
+    ++diag_.bytes;
+    diag_.tail[diag_.tail_head] = b;
+    diag_.tail_head = (diag_.tail_head + 1) % sizeof(diag_.tail);
+    if (diag_.tail_count < sizeof(diag_.tail)) ++diag_.tail_count;
     rx_last_byte_ms_ = millis();
     RxMode rx = static_cast<RxMode>(rx_mode_);
 
@@ -125,6 +152,7 @@ void As5600Sensor::pollUart() {
 
       as5600_link::Frame frame;
       if (!as5600_link::decode(rx_buf_, &frame)) {
+        ++diag_.bad;
         continue;
       }
       applyStreamSample(frame.raw, frame.status, frame.agc, frame.magnitude);
@@ -134,6 +162,7 @@ void As5600Sensor::pollUart() {
     const uint8_t need = as5600_link::replyFrameLen(rx_buf_, rx_len_);
     if (need == 0) {
       if (rx_len_ >= 5) {
+        ++diag_.bad;
         rx_len_ = 0;
         rx_mode_ = static_cast<uint8_t>(RxMode::Hunt);
       }
@@ -145,7 +174,12 @@ void As5600Sensor::pollUart() {
 
     as5600_link::BridgeReply reply;
     if (as5600_link::decodeReply(rx_buf_, need, &reply)) {
+      ++diag_.valid;
+      diag_.last_reply_id = reply.req_id;
+      diag_.last_reply_type = reply.type;
       applyBridgeReply(reply);
+    } else {
+      ++diag_.bad;
     }
     rx_len_ = 0;
     rx_mode_ = static_cast<uint8_t>(RxMode::Hunt);
@@ -159,12 +193,42 @@ void As5600Sensor::pollUart() {
     bridge_reply_.req_id = bridge_req_id_;
     bridge_reply_.rtt_ms = millis() - bridge_sent_ms_;
     bridge_pending_ = false;
+    ++diag_.timeouts;
   }
 
   if (ok_ && (millis() - last_frame_ms_) > as5600_link::kStaleMs) {
     ok_ = false;
     status_ok_ = false;
   }
+#if !defined(TDISPLAY_S3_PROD)
+  logUartDiagnostics(); // Bench stream must not interleave production USB records.
+#endif
+}
+
+void As5600Sensor::logUartDiagnostics() {
+  const uint32_t now = millis();
+  if (now - diag_.last_log < 1000 || !Serial) return;
+  diag_.last_log = now;
+  char tail[sizeof(diag_.tail) * 3 + 1] = {};
+  for (uint8_t i = 0; i < diag_.tail_count; ++i) {
+    const uint8_t index = (diag_.tail_head + sizeof(diag_.tail) -
+                           diag_.tail_count + i) % sizeof(diag_.tail);
+    snprintf(tail + i * 3, 4, "%02X ", diag_.tail[index]);
+  }
+  Serial.printf("[uart-diag-v3] ms=%lu RX=%u TX=%u baud=%lu sent=%lu bytes=%lu "
+                "valid=%lu bad=%lu matched=%lu ignored=%lu timeout=%lu partial=%lu "
+                "pending=%u req=%u last_id=%u type=%02X tail=[%s]\n",
+                (unsigned long)now, diag_.rx_pin, diag_.tx_pin,
+                (unsigned long)diag_.baud, (unsigned long)diag_.sent,
+                (unsigned long)diag_.bytes, (unsigned long)diag_.valid,
+                (unsigned long)diag_.bad, (unsigned long)diag_.matched,
+                (unsigned long)diag_.ignored, (unsigned long)diag_.timeouts,
+                (unsigned long)diag_.partial, bridge_pending_, bridge_req_id_,
+                diag_.last_reply_id, diag_.last_reply_type, tail);
+  Serial.printf("[uart-reg] baud=%lu conf0=%08lx matrix=%08lx gpio44=%d iomux=%08lx\n",
+                (unsigned long)uart_->baudRate(), (unsigned long)UART1.conf0.val,
+                (unsigned long)GPIO.func_in_sel_cfg[U1RXD_IN_IDX].val,
+                digitalRead(44), (unsigned long)REG_READ(GPIO_PIN_MUX_REG[44]));
 }
 
 bool As5600Sensor::update() {
@@ -218,6 +282,7 @@ bool As5600Sensor::sendBridgeCommand(as5600_link::BridgeCmd cmd, uint8_t req_id,
   bridge_sent_ms_ = millis();
   bridge_pending_ = true;
   uart_->print(line);
+  ++diag_.sent;
   return true;
 }
 

@@ -362,7 +362,7 @@ async function writeSoftwareManualHtml() {
     <section class="manual-cover">
       <p class="lede">Private Reserve · DIN controller</p>
       <h1>Software User Manual</h1>
-      <p>Operator screens for production image <code>tdisplay_s3_prod</code> on the LilyGo T-Display-S3 (Board&nbsp;A).</p>
+      <p>Operator screens for production image <code>tdisplay_s3_prod_uart</code> (XIAO UART bridge) on the LilyGo T-Display-S3 (Board&nbsp;A).</p>
       <p>The LCD and the phone web page share one controller state.</p>
       <ol class="toc">
           ${toc}

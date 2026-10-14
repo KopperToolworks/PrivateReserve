@@ -26,6 +26,14 @@ void stopPwm() { ledcWrite(0, 0); }
 
 void netBegin(NetBootStatus status) {
   const Settings& s = store.settings;
+  store.networking_active = false;
+  if (s.networking_disabled == 1) {
+    WiFi.mode(WIFI_OFF);
+    if (status) status("Networking disabled", "USB and local controls available");
+    Serial.println(F("[net] disabled; Wi-Fi, web, mDNS and OTA off"));
+    return;
+  }
+  store.networking_active = true;
   bool sta_ok = false;
   if (s.wifi_sta_ssid[0] != '\0') {
     if (status) status("Connecting to Wi-Fi...", s.wifi_sta_ssid);
@@ -99,7 +107,7 @@ void netBegin(NetBootStatus status) {
 }
 
 void netLoop() {
-  if (ota_started && door.idle()) {
+  if (store.networking_active && ota_started && door.idle()) {
     ArduinoOTA.handle();
   }
 }

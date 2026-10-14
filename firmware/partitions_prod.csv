@@ -1,0 +1,9 @@
+# Preserve boot, OTA slots and legacy/system NVS addresses. App records get 128 KiB.
+# Name, Type, SubType, Offset, Size, Flags
+nvs, data, nvs, 0x9000, 0x5000,
+otadata, data, ota, 0xe000, 0x2000,
+app0, app, ota_0, 0x10000, 0x640000,
+app1, app, ota_1, 0x650000, 0x640000,
+prsv_nvs, data, nvs, 0xc90000, 0x20000,
+spiffs, data, spiffs, 0xcb0000, 0x340000,
+coredump, data, coredump, 0xff0000, 0x10000,

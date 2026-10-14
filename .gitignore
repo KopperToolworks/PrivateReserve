@@ -8,3 +8,5 @@ Thumbs.db
 # Local build output
 docs/node_modules/
 firmware/.pio/
+
+firmware/src/prod/fw_build.h

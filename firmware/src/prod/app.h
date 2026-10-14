@@ -4,16 +4,14 @@
 #include "types.h"
 
 #include "bottle_key.h"
-#include "debounced_input.h"
-#include "rocker_control.h"
 
 class App {
  public:
   void begin(BottleKeySensor* key);
+  void notifySetupComplete();
   void update();
-  void printInputDiagnostics() const;
   void handle(Cmd cmd, int32_t arg, const char* text = nullptr);
-  void jump(Screen s) { go(s); }
+  void jump(Screen s);
   void compose();
   const View& view() const { return view_; }
   Screen screen() const { return screen_; }
@@ -75,16 +73,11 @@ class App {
   uint32_t last_press_ms = 0;
 
  private:
-  RockerControl rocker_control_;
-  DebouncedInput open_input_, close_input_;
-  uint32_t input_poll_count_ = 0;
-  uint32_t press_count_ = 0;
-  uint32_t hold_count_ = 0;
   void pollInputs();
-  bool calibrationBlockedByFault();
-  void pollMomentary(bool down, DebouncedInput& input,
+  void pollMomentary(bool down, bool& last, uint32_t& edge_ms,
                      uint32_t& down_ms, bool& hold_sent, bool revert_turn);
   void pollTriggers();
+  bool rocker_retry_pending_ = false;
   void clearDiagInject();
   void pulseRocker(bool open);
   void pulseKey();
@@ -102,8 +95,35 @@ class App {
   void persistJogSettings();
   void nudgeJogSetting(int32_t dir);
   void updateCal();
+  bool stroke_gap_ = false;
+  uint8_t stroke_edit_ = 0; // 0: menu, 1: whole inches, 2: sixteenths
+  bool stroke_move_ = false;
+  bool stroke_probe_ = false;
+  bool stroke_ready_ = false;
+  float stroke_measurement_ = 0;
+  const char* seatedStartBlock() const;
+  void updateSeated();
+  void updateSeatedMotion();
+  void captureSeated(bool by_stall);
+  void updateDrift();
+  void beginDrift();
+  int32_t driftSuggestion() const;
+  bool drift_active_ = false, drift_ready_ = false, drift_wait_ = false, drift_prep_ = false;
+  uint8_t drift_runs_ = 0, drift_stats_page_ = 0;
+  uint32_t drift_reject_seen_ = 0, drift_seen_ = 0, drift_pause_ = 0, drift_save_ms_ = 0;
+  bool drift_save_failed_ = false;
+  Travel drift_dir_ = Travel::Open;
+  DriftSummary drift_candidate_[2];
   void updateLearn();
+  void beginLearn();
+  void stopLearn(const char* why);
+  bool launchLearn(Travel dir);
+  const char* learnStartBlock() const;
   void finishProbe(bool open_end);
+  void startMarkerProbe(bool open_end);
+  bool close_reference_saved_ = false;
+  int32_t close_reference_counts_ = 0;
+  void updateMarkerProbe(bool open_end);
   uint8_t markerProbeNeed() const;
   void applyEdit(int32_t n);
   void acceptEdit();
@@ -146,8 +166,6 @@ class App {
   Screen cal_target_ = Screen::CalCurrentZero;
   MotorOwner owner_ = MotorOwner::Som;
   uint8_t cursor_ = 0;
-  bool shaft_target_set_ = false;
-  bool run_saved_mode_ = false;
   uint8_t scroll_ = 0;
   uint8_t prev_cursor_ = 0;
   Screen prev_screen_ = Screen::Status;
@@ -173,29 +191,73 @@ class App {
   uint8_t probe_n_ = 0;
   int32_t probe_edge_[6] = {};
   int32_t probe_spread_ = 0;
+  enum class ProbePhase : uint8_t { Idle, Seek, Backoff };
+  ProbePhase probe_phase_ = ProbePhase::Idle;
+  int32_t probe_backoff_start_ = 0;
+  int32_t probe_release_position_ = 0;
+  uint32_t probe_backoff_ms_ = 0;
+  bool probe_released_ = false;
   int32_t jitter_min_ = 0;
   int32_t jitter_max_ = 0;
   uint32_t stage_t0_ = 0;
-  bool spring_pulse_running_ = false;
-  bool spring_test_ready_ = false;
-  int32_t spring_pulse_start_ = 0;
-  int64_t spring_pulse_delta_ = 0;
+  bool seated_active_ = false;
+  bool seated_backoff_ = false;
+  bool seated_reference_ = false;
+  int32_t seated_return_start_ = 0;
+  int64_t seated_return_bound_ = 0;
+  uint32_t seated_return_ms_ = 0;
+  bool seated_current_stop_ = false;
+  float seated_stop_amps_ = 0;
+  float seated_stop_limit_ = 0;
+  char seated_stop_reason_[80] = {};
+  bool seated_powered_ = false;
+  bool seated_marker_seen_ = false;
+  bool seated_high_ = false;
+  bool seated_candidate_ = false;
+  bool seated_by_stall_ = false;
+  uint32_t seated_marker_ms_ = 0;
+  uint32_t seated_powered_ms_ = 0;
+  uint32_t seated_high_ms_ = 0;
+  int32_t seated_candidate_counts_ = 0;
+  int32_t seated_best_position_ = 0;
   uint8_t key_capture_ = 0;
   uint8_t learn_run_ = 0;
   Travel learn_dir_ = Travel::Close;
-  uint32_t bin_n_[kBinCount] = {};
-  float bin_sum_[kBinCount] = {};
-  float bin_sum2_[kBinCount] = {};
-  float bin_peak_[kBinCount] = {};
+  bool spring_pulse_running_ = false;
+  int32_t spring_pulse_start_ = 0;
+  int32_t spring_pulse_delta_ = -1;
+  bool learn_active_ = false;
+  bool learn_preparing_ = false;
+  bool learn_ready_ = false;
+  bool learn_released_ = false;
+  bool learn_bound_stop_ = false;
+  int64_t learn_stop_progress_ = 0;
+  int64_t learn_stop_span_ = 0;
+  int64_t learn_stop_bound_ = 0;
+  bool learn_stop_open_ = false;
+  bool learn_stop_close_ = false;
+  int32_t learn_start_counts_ = 0;
+  int64_t learn_pass_span_ = 0;
+  uint32_t learn_departure_ms_ = 0;
+  uint32_t learn_sample_ms_ = 0;
+  uint32_t learn_pause_ms_ = 0;
+  uint32_t bin_n_[2][kBinCount] = {};
+  float bin_sum_[2][kBinCount] = {};
+  float bin_sum2_[2][kBinCount] = {};
+  float bin_peak_[2][kBinCount] = {};
+  bool learn_seen_[kBinCount] = {};
+  uint8_t learn_coverage_[2] = {};
   LoadTable learn_acc_;
   bool setting_dirty_ = false;
   bool last_open_rocker_ = false;
   bool last_close_rocker_ = false;
   BottleKeySensor::State last_key_ = BottleKeySensor::State::Unknown;
-  DebouncedInput rotary_switch_;
+  bool last_sw_ = false;
+  uint32_t sw_change_ms_ = 0;
   uint32_t sw_down_ms_ = 0;
   bool sw_hold_sent_ = false;
-  DebouncedInput user_switch_;
+  bool last_user_ = false;
+  uint32_t user_change_ms_ = 0;
   uint32_t user_down_ms_ = 0;
   bool user_hold_sent_ = false;
   uint32_t rocker_change_ms_ = 0;

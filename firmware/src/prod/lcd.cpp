@@ -599,7 +599,7 @@ void lcdDraw(Arduino_GFX* g) {
   }
 
   if (v.nitems) {
-    const uint8_t nitems = v.nitems > 14 ? 14 : v.nitems;
+    const uint8_t nitems = v.nitems > kMenuCapacity ? kMenuCapacity : v.nitems;
     g->setFont(&FreeSans9pt7b);
     g->setTextSize(1);
     for (uint8_t i = 0; i < nitems; ++i) {

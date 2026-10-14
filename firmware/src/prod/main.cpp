@@ -1,3 +1,5 @@
+#include "motion_trace_usb.h"
+#include "fw_build.h"
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 
@@ -5,12 +7,13 @@
 #include "as5600.h"
 #include "bottle_key.h"
 #include "config.h"
+#include "display.h"
 #include "door.h"
 #include "lcd.h"
+#include <esp_task_wdt.h>
 #include "net.h"
 #include "store.h"
 
-namespace {
 #define GFX_BL 38
 
 Arduino_GFX* output_display = new Arduino_ST7789(
@@ -24,6 +27,7 @@ Arduino_Canvas* canvas =
 BottleKeySensor bottle_key;
 As5600Sensor as5600;
 
+namespace {
 volatile int32_t rotary_count = 0;
 volatile uint8_t rotary_state = 0;
 int32_t rotary_seen = 0;
@@ -43,6 +47,15 @@ void IRAM_ATTR onRotaryChange() {
 }
 }  // namespace
 
+void prodDisplayWake() {
+  pinMode(15, OUTPUT);
+  digitalWrite(15, HIGH);
+  pinMode(GFX_BL, OUTPUT);
+  output_display->begin();
+  output_display->setRotation(kDisplayRotation);
+  digitalWrite(GFX_BL, HIGH);
+}
+
 void setup() {
   Serial.begin(kSerialBaud);
   delay(200);
@@ -60,7 +73,7 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(pins::kRotaryDt), onRotaryChange,
                   CHANGE);
 
-  store.begin();
+  const bool storage_ok = store.begin();
 #if defined(AS5600_UART_BRIDGE)
   as5600.begin(pins::kAs5600UartRx, pins::kAs5600UartTx, pins::kAs5600UartBaud);
 #else
@@ -82,20 +95,42 @@ void setup() {
   canvas->flush();
   digitalWrite(GFX_BL, HIGH);
 
+  if (!storage_ok) {
+    lcdDrawBoot(canvas, "STORAGE ERROR - motor disabled", store.reject);
+    canvas->flush();
+    Serial.printf("[storage] %s\n", store.reject);
+    // Leave the USB bootloader available; never move with default/partial geometry.
+    while (true) { esp_task_wdt_reset(); delay(100); }
+  }
+
   netBegin([](const char* status, const char* detail) {
     lcdDrawBoot(canvas, status, detail);
     canvas->flush();
   });
   webBegin();
+  app.notifySetupComplete();
+  app.update();
+  app.compose();
+  lcdDraw(canvas);
+  canvas->flush();
 
   Serial.println(F("private-reserve production"));
+  Serial.printf("Creep duty: %u/%u (%.1f%%)\n", store.settings.pwm_creep_duty,
+                kPwmMaxDuty, 100.0f * store.settings.pwm_creep_duty / kPwmMaxDuty);
+  Serial.printf("Move timeout: %lu ms\n",
+                static_cast<unsigned long>(store.settings.move_timeout_ms));
 #if defined(AS5600_UART_BRIDGE)
   Serial.println(F("AS5600: UART bridge on GPIO44 RX — docs/XIAO_UART_AS5600.md"));
 #else
   Serial.println(F("AS5600: local I2C GPIO43/44"));
 #endif
   Serial.println(F("Status is the default screen. EC11 or web to navigate."));
+  Serial.printf("# TRACE READY build=%s\n", kFwBuildStamp);
+  Serial.setTxTimeoutMs(0); // Trace output must never wait for a host reader.
+
 }
+
+MotionTraceUsb traceUsb;
 
 void loop() {
   netLoop();
@@ -112,16 +147,13 @@ void loop() {
   }
 
   app.update();
-
-  // Read-only USB snapshot: no reset, navigation, or motor command.
-  if (Serial.available() > 0 && Serial.read() == 'd') {
-    app.printInputDiagnostics();
-  }
+  traceUsb.poll(Serial, motionTrace, door.running(), kFwBuildStamp, door.obstructionDetail());
 
   const uint32_t now = millis();
   if (now - last_frame_ms >= 100) {
     last_frame_ms = now;
     if (app.displayOn()) {
+      app.compose();
       lcdDraw(canvas);
       canvas->flush();
     }

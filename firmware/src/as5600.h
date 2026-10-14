@@ -61,6 +61,15 @@ class As5600Sensor {
 #endif
 #if defined(AS5600_UART_BRIDGE)
   void pollUart();
+  void logUartDiagnostics();
+  struct UartDiagnostics {
+    uint32_t bytes = 0, valid = 0, bad = 0, matched = 0, ignored = 0;
+    uint32_t timeouts = 0, partial = 0, sent = 0, last_log = 0;
+    uint8_t tail[16] = {}, tail_head = 0, tail_count = 0;
+    uint8_t last_reply_id = 0, last_reply_type = 0;
+    uint8_t rx_pin = 0, tx_pin = 0;
+    uint32_t baud = 0;
+  } diag_;
 #endif
 
   uint8_t addr_ = 0x36;

@@ -1,10 +1,11 @@
+#include "motion_trace.h"
 #include "app.h"
 
 #include "config.h"
 #include "ec11_calibration.h"
-#include "travel_position.h"
 
 #include <WiFi.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -17,10 +18,16 @@ constexpr int kJogStepEditIncMs = 50;
 constexpr int kJogStepEditMinCounts = 16;
 constexpr int kJogStepEditMaxCounts = 512;
 constexpr int kJogStepEditIncCounts = 16;
+constexpr uint32_t kSeatedInrushMs = 400;
+constexpr uint32_t kSeatedCurrentHoldMs = 150;
+constexpr uint32_t kSeatedAfterMarkerMs = 2500;
+constexpr float kSeatedDecayAmps = 0.15f;
+constexpr int32_t kMarkerBackoffCounts = 1600;
+constexpr int32_t kMarkerClearanceCounts = 40;
 
 bool isJogScreen(Screen s) {
   return s == Screen::DiagJog || s == Screen::DiagJogCounts ||
-         s == Screen::DiagRunLimit || s == Screen::DiagShaft;
+         s == Screen::DiagRunLimit || s == Screen::DiagReference;
 }
 
 int dutyToPct(uint16_t duty) {
@@ -73,8 +80,14 @@ void App::begin(BottleKeySensor* key) {
 
 void App::setDisplayOn(bool on) {
   display_on_ = on;
-  digitalWrite(kPanelPowerPin, on ? HIGH : LOW);
+  // Blank/wake toggles backlight only. Panel power (GPIO15) stays up after
+  // setup so we avoid a multi-hundred-ms ST7789 re-init on every wake — that
+  // blocked the loop long enough for a held knob to read as HOLD (back).
   digitalWrite(kBacklightPin, on ? HIGH : LOW);
+}
+
+void App::notifySetupComplete() {
+  last_activity_ = millis();
 }
 
 uint32_t App::displayRemainMs() const {
@@ -91,6 +104,14 @@ void App::wake() {
   if (!display_on_) {
     setDisplayOn(true);
     goStatus();
+    // Waking often starts with the same press that turned the backlight on.
+    // Restart the hold timer so that slow work does not become HOLD (back).
+    const bool sw = digitalRead(pins::kRotarySw) ==
+                    (kRotarySwitchActiveLow ? LOW : HIGH);
+    if (sw) {
+      sw_down_ms_ = millis();
+      sw_hold_sent_ = false;
+    }
   }
 }
 
@@ -124,7 +145,7 @@ void App::addRotary(int32_t steps) {
   const int32_t d = next - detents_;
   detents_ = next;
   if (d) {
-    handle(Cmd::Turn, screen_ == Screen::DiagShaft ? d : (d > 0 ? 1 : -1));
+    handle(Cmd::Turn, d > 0 ? 1 : -1);
   }
 }
 
@@ -150,15 +171,20 @@ void App::revertRecentTurn() {
 }
 
 void App::go(Screen s) {
-  if (s != Screen::Status && door.rockerMotion()) {
-    door.requestControlledStop(false);
-  }
-  if (screen_ == Screen::DiagShaft && s != Screen::DiagShaft) {
+  if (screen_ == Screen::DiagReference && s != screen_) door.cancel();
+  if (screen_ == Screen::CalSeated && s != Screen::CalSeated) {
     door.cancel();
+    seated_active_ = false;
+    seated_candidate_ = false;
   }
-  if (s == Screen::DiagShaft) shaft_target_set_ = false;
-  door.setEncoderDiagnostics(s == Screen::DiagShaft || s == Screen::DiagJogCounts ||
-                             s == Screen::DiagRunLimit);
+  if (screen_ == Screen::CalStroke && s != screen_) {
+    if (stroke_move_) door.cancel();
+    stroke_move_ = false;
+    stroke_edit_ = false;
+  }
+  if (s == Screen::CalStroke || s == Screen::CalDrift) calNote[0] = 0;
+  if (s == Screen::CalStroke && stroke_measurement_ <= 0)
+    stroke_measurement_ = store.settings.stroke_inches > 0.1f ? store.settings.stroke_inches : 32.0f;
   if (isJogScreen(screen_) && !isJogScreen(s)) {
     persistJogSettings();
   }
@@ -167,6 +193,10 @@ void App::go(Screen s) {
     clearBridgeGraph();
   }
 #endif
+  if (screen_ == Screen::CalDriftRun && s != screen_) {
+    if (drift_active_) door.cancel();
+    drift_active_ = drift_ready_ = false;
+  }
   clearDiagInject();
   screen_ = s;
   cursor_ = 0;
@@ -193,7 +223,7 @@ void App::go(Screen s) {
     }
   } else if (s == Screen::DiagObstTest) {
     owner_ = MotorOwner::ObstTest;
-  } else if (s >= Screen::CalPathClear && s <= Screen::CalLearnLoaded) {
+  } else if (s >= Screen::CalPathClear && s <= Screen::CalDriftStats) {
     owner_ = MotorOwner::Cal;
   } else if (s == Screen::CalMenu || s == Screen::DiagMenu ||
              s == Screen::SetMenu || s == Screen::ModeMenu ||
@@ -207,6 +237,11 @@ void App::go(Screen s) {
       owner_ = MotorOwner::Som;
     }
   }
+  if (s == Screen::CalSpringTakeup && !spring_pulse_running_) {
+    pending_float_ = store.cal.spring_windup_ok ? store.cal.spring_windup_inches
+                                                : 0.5f;
+    spring_pulse_delta_ = -1;
+  }
 }
 
 void App::goStatus() {
@@ -215,11 +250,20 @@ void App::goStatus() {
 }
 
 bool App::somBlocked() const {
-  return !store.somReady() || !door.positionTrusted() ||
+  return !store.somReady() || (!door.positionTrusted() && !door.departureReady()) ||
+         door.referencing() ||
          door.phase() == DoorPhase::Fault;
 }
 
+void App::jump(Screen s) {
+  door.inhibitBootReference();
+  if (door.referencing()) door.cancel();
+  go(s);
+}
+
 void App::handle(Cmd cmd, int32_t arg, const char* text) {
+  door.inhibitBootReference();
+  if (door.referencing() && cmd != Cmd::Press && cmd != Cmd::Hold) return;
   wake();
   if (cmd == Cmd::JogBeat) {
     if (screen_ == Screen::DiagJog) {
@@ -247,10 +291,8 @@ void App::handle(Cmd cmd, int32_t arg, const char* text) {
   if (cmd == Cmd::Turn) {
     onTurn(arg);
   } else if (cmd == Cmd::Press) {
-    ++press_count_;
     onPress();
   } else if (cmd == Cmd::Hold) {
-    ++hold_count_;
     onHold();
   }
 }
@@ -294,8 +336,26 @@ void App::nudgeJogSetting(int32_t dir) {
 }
 
 void App::cancelProc() {
+  if (screen_ == Screen::CalSeated) {
+    // A confirmed seating stall is an expected measurement endpoint. Rejecting
+    // the candidate must acknowledge it just as accepting the candidate does.
+    // Other faults remain latched for explicit acknowledgement in Status.
+    if (seated_candidate_ && seated_by_stall_ && door.fault() == FaultId::MotionStall) {
+      door.acknowledgeFault();
+      if (door.fault() == FaultId::MotionStall) {
+        copy(calNote, sizeof(calNote), "wait for current decay; HOLD to cancel");
+        return;
+      }
+    }
+    seated_active_ = seated_candidate_ = seated_backoff_ = seated_reference_ = false;
+    seated_powered_ = seated_marker_seen_ = seated_by_stall_ = false;
+    probe_phase_ = ProbePhase::Idle;
+  }
   persistJogSettings();
   door.cancel();
+  spring_pulse_running_ = false;
+  learn_active_ = learn_ready_ = false;
+  drift_active_ = drift_ready_ = false;
   owner_ = MotorOwner::Som;
   if (screen_ >= Screen::CalMenu && screen_ <= Screen::CalReview) {
     go(Screen::CalMenu);
@@ -306,10 +366,10 @@ void App::cancelProc() {
 }
 
 void App::onHold() {
-  if (door.fault() != FaultId::None && door.fault() != FaultId::PositionUnknown &&
-      screen_ == Screen::Status) {
-    return;
-  }
+  if (door.referencing()) { door.cancel(); return; }
+  if (screen_ == Screen::ReferenceConfirm) { goStatus(); return; }
+  // Menu access must remain available when a live condition prevents ACK.
+  // Navigating away from Status does not acknowledge or clear the motor fault.
   switch (screen_) {
     case Screen::Status:
       go(Screen::ModeMenu);
@@ -327,8 +387,8 @@ void App::onHold() {
       break;
     case Screen::DiagJog:
     case Screen::DiagJogCounts:
-    case Screen::DiagShaft:
     case Screen::DiagRunLimit:
+    case Screen::DiagReference:
     case Screen::DiagObstTest:
       cancelProc();
       break;
@@ -355,11 +415,16 @@ void App::onHold() {
     case Screen::CalLearnLoaded:
       cancelProc();
       break;
+    case Screen::CalDrift:
+    case Screen::CalDriftRun:
+    case Screen::CalDriftStats:
+      cancelProc();
+      break;
     case Screen::CalReview:
       go(Screen::CalMenu);
       break;
     default:
-      if (screen_ >= Screen::DiagBottleKey && screen_ <= Screen::DiagCalStatus) {
+      if (screen_ >= Screen::DiagBottleKey && screen_ <= Screen::DiagReference) {
         go(Screen::DiagMenu);
       } else if (screen_ >= Screen::SetMotion &&
                  screen_ <= Screen::SetWifiCleared) {
@@ -371,40 +436,24 @@ void App::onHold() {
   }
 }
 
-bool App::calibrationBlockedByFault() {
-  if (door.phase() != DoorPhase::Fault ||
-      door.fault() == FaultId::PositionUnknown) {
-    return false;
-  }
-  // Keep fault acknowledgement explicit. Canceling or changing settings does
-  // not clear a latched fault, and startCreep() cannot start through one.
-  goStatus();
-  copy(ignore_, sizeof(ignore_), "acknowledge fault, then retry calibration");
-  return true;
-}
-
 void App::startStage(Screen s) {
-  if (s == Screen::CalSpringTakeup &&
-      (!store.cal.direction_ok || store.derivedStepsPerInch() <= 0)) {
-    copy(ignore_, sizeof(ignore_), "complete direction, markers and stroke first");
-    copy(calNote, sizeof(calNote), ignore_);
-    return;
-  }
-  if ((s == Screen::CalLearnEmpty || s == Screen::CalLearnLoaded) &&
-      (!store.cal.spring_windup_ok || store.derivedStepsPerInch() <= 0)) {
-    copy(ignore_, sizeof(ignore_), "complete stroke and spring take-up first");
-    copy(calNote, sizeof(calNote), ignore_);
-    return;
-  }
-  if (s == Screen::CalSpringTakeup) {
-    spring_test_ready_ = false;
-    spring_pulse_running_ = false;
-    spring_pulse_delta_ = 0;
-    pending_float_ = store.cal.spring_windup_ok ? store.cal.spring_windup_inches : 0.5f;
+  close_reference_saved_ = false;
+  if (s == Screen::CalSeated) {
+    seated_stop_reason_[0] = 0;
+    seated_current_stop_ = false;
+    if (const char* why = seatedStartBlock()) {
+      door.cancel();
+      go(Screen::CalSeated);
+      seated_active_ = seated_candidate_ = false;
+      seated_marker_seen_ = false;
+      copy(calNote, sizeof(calNote), why);
+      return;
+    }
   }
   path_ok_[0] = path_ok_[1] = path_ok_[2] = false;
   probe_n_ = 0;
   probe_spread_ = 0;
+  probe_phase_ = ProbePhase::Idle;
   key_capture_ = 0;
   learn_run_ = 0;
   stage_t0_ = millis();
@@ -414,11 +463,8 @@ void App::startStage(Screen s) {
   const bool moves = s == Screen::CalDirection || s == Screen::CalOpenMarker ||
                      s == Screen::CalCloseMarker || s == Screen::CalSeated ||
                      s == Screen::CalSpringTakeup ||
-                     s == Screen::CalLearnEmpty || s == Screen::CalLearnLoaded;
+                     s == Screen::CalLearnEmpty || s == Screen::CalLearnLoaded || s == Screen::CalDriftRun;
   if (moves) {
-    if (calibrationBlockedByFault()) {
-      return;
-    }
     go(Screen::CalPathClear);
     return;
   }
@@ -441,15 +487,20 @@ void App::onTurn(int32_t n) {
     door.startJog(dir > 0 ? Travel::Close : Travel::Open);
     return;
   }
+  if (screen_ == Screen::DiagReference) {
+    if (!door.running()) cursor_ = (cursor_ + (dir > 0 ? 1 : 3)) % 4;
+    confirm_hits_ = 0;
+    return;
+  }
   if (screen_ == Screen::DiagRunLimit) {
     if (door.running()) {
       return;
     }
     int i = static_cast<int>(cursor_) + dir;
     if (i < 0) {
-      i = 2;
+      i = 1;
     }
-    if (i > 2) {
+    if (i > 1) {
       i = 0;
     }
     cursor_ = static_cast<uint8_t>(i);
@@ -466,29 +517,27 @@ void App::onTurn(int32_t n) {
     }
     return;
   }
-  if (screen_ == Screen::DiagShaft) {
-    shaft_target_set_ = true;
-    // Match knob rotation to the shaft dial's visual direction.
-    if (!door.startShaftJog(-n)) {
-      copy(ignore_, sizeof(ignore_), door.lastHint());
-    } else {
-      ignore_[0] = 0;
-    }
-    return;
-  }
   if (screen_ == Screen::SetEdit) {
     applyEdit(dir);
     return;
   }
   if (screen_ == Screen::CalStroke) {
-    store.pending.stroke_inches =
-        clampf(store.pending.stroke_inches + dir * 0.1f, 10.0f, 48.0f);
+    if (stroke_move_) return;
+    if (stroke_edit_) {
+      const int ticks = static_cast<int>(stroke_measurement_ * 16.0f + 0.5f);
+      int whole = ticks / 16;
+      int fraction = ticks % 16;
+      if (stroke_edit_ == 1) whole = std::max(10, std::min(96, whole + dir));
+      else fraction = std::max(0, std::min(15, fraction + dir));
+      if (whole == 96) fraction = 0;
+      stroke_measurement_ = whole + fraction / 16.0f;
+    } else {
+      cursor_ = static_cast<uint8_t>((int(cursor_) + (dir > 0 ? 1 : 3)) % 4);
+    }
     return;
   }
   if (screen_ == Screen::CalSpringTakeup) {
-    if (spring_test_ready_ && !door.running()) {
-      pending_float_ = clampf(pending_float_ + dir / 16.0f, 0.0f, 2.0f);
-    }
+    pending_float_ = clampf(pending_float_ + dir * 0.0625f, 0.0625f, 2.0f);
     return;
   }
   if (screen_ == Screen::CalPathClear) {
@@ -555,9 +604,9 @@ void App::onTurn(int32_t n) {
       break;
     case Screen::DiagMenu:
 #if defined(AS5600_UART_BRIDGE)
-      wrap(15);
+      wrap(16);
 #else
-      wrap(14);
+      wrap(15);
 #endif
       break;
 #if defined(AS5600_UART_BRIDGE)
@@ -565,17 +614,20 @@ void App::onTurn(int32_t n) {
       wrap(5);
       break;
 #endif
-    case Screen::CalMenu:
-      wrap(11);
-      break;
-    case Screen::CalReview:
+    case Screen::CalDrift:
       wrap(7);
+      break;
+    case Screen::SetNetwork:
+      wrap(2);
+      break;
+    case Screen::CalMenu:
+      wrap(12);
       break;
     case Screen::SetMenu:
       wrap(7);
       break;
     case Screen::SetMotion:
-      wrap(7);
+      wrap(6);
       break;
     case Screen::SetTravel:
       wrap(6);
@@ -784,7 +836,6 @@ void App::saveSettings() {
   const bool profile_changed =
       store.pending.pwm_max_duty != store.settings.pwm_max_duty ||
       store.pending.move_accel_ms != store.settings.move_accel_ms ||
-      store.pending.move_cruise_ms != store.settings.move_cruise_ms ||
       store.pending.move_decel_ms != store.settings.move_decel_ms;
   store.saveSettings(store.pending);
   if (profile_changed) {
@@ -796,6 +847,12 @@ void App::saveSettings() {
 }
 
 void App::onPress() {
+  if (door.referencing()) { door.cancel(); return; }
+  if (screen_ == Screen::ReferenceConfirm) {
+    door.startReference();
+    goStatus();
+    return;
+  }
   if (screen_ == Screen::Status) {
     if (door.phase() == DoorPhase::Fault &&
         door.fault() != FaultId::PositionUnknown) {
@@ -837,7 +894,7 @@ void App::onPress() {
           Screen::DiagLimits,    Screen::DiagRockers,   Screen::DiagCurrent,
           Screen::DiagPwm,       Screen::DiagJog,       Screen::DiagJogCounts,
           Screen::DiagRunLimit,  Screen::DiagObstTest,  Screen::DiagTableClose,
-          Screen::DiagEc11,      Screen::DiagNetwork,   Screen::DiagCalStatus};
+          Screen::DiagEc11,      Screen::DiagNetwork,   Screen::DiagCalStatus, Screen::DiagReference};
 #else
       static const Screen kDiag[] = {
           Screen::DiagBottleKey, Screen::DiagShaft,     Screen::DiagLimits,
@@ -845,7 +902,7 @@ void App::onPress() {
           Screen::DiagJog,       Screen::DiagJogCounts, Screen::DiagRunLimit,
           Screen::DiagObstTest,
           Screen::DiagTableClose, Screen::DiagEc11,     Screen::DiagNetwork,
-          Screen::DiagCalStatus};
+          Screen::DiagCalStatus, Screen::DiagReference};
 #endif
       go(kDiag[cursor_]);
       if (isJogScreen(kDiag[cursor_])) {
@@ -914,22 +971,28 @@ void App::onPress() {
       persistJogSettings();
       cursor_ = static_cast<uint8_t>((cursor_ + 1) % 3);
       break;
-    case Screen::DiagShaft:
-      door.cancel();
-      copy(ignore_, sizeof(ignore_), "stopped");
+    case Screen::DiagReference:
+      if (door.running()) { door.cancel(); confirm_hits_ = 0; break; }
+      if (door.fault() != FaultId::None && door.fault() != FaultId::PositionUnknown) {
+        door.acknowledgeFault(); confirm_hits_ = 0; break;
+      }
+      if (cursor_ < 2) {
+        if (!door.startReferenceJog(cursor_ == 0 ? Travel::Open : Travel::Close))
+          copy(ignore_, sizeof(ignore_), door.lastHint());
+        else ignore_[0] = 0;
+      } else if (++confirm_hits_ >= 2) {
+        confirm_hits_ = 0;
+        if (!(cursor_ == 2 ? door.prepareBootPosition() : door.startReference()))
+          copy(ignore_, sizeof(ignore_), "reference prerequisites missing");
+        else ignore_[0] = 0;
+      }
       break;
     case Screen::DiagRunLimit:
-      if (door.running()) {
+      if (!door.idle()) {
         door.cancel();
         break;
       }
-      if (cursor_ == 2) {
-        run_saved_mode_ = !run_saved_mode_;
-        ignore_[0] = 0;
-        break;
-      }
-      if (!(run_saved_mode_ ? door.startRunToSavedLimit(cursor_ == 0) :
-            door.startRunToLimit(cursor_ == 0 ? Travel::Open : Travel::Close))) {
+      if (!door.startRunToLimit(cursor_ == 0 ? Travel::Open : Travel::Close)) {
         copy(ignore_, sizeof(ignore_), door.lastHint());
       } else {
         ignore_[0] = 0;
@@ -940,49 +1003,109 @@ void App::onPress() {
       rotary_raw_ = 0;
       break;
     case Screen::CalMenu:
-      if (cursor_ == 10) {
+      if (cursor_ == 11) {
         go(Screen::CalReview);
+      } else if (cursor_ == 10) {
+        go(Screen::CalDrift);
       } else {
         static const Screen kCal[] = {
             Screen::CalCurrentZero, Screen::CalDirection, Screen::CalOpenMarker,
             Screen::CalCloseMarker, Screen::CalSeated,    Screen::CalStroke,
-            Screen::CalSpringTakeup,
-            Screen::CalLearnEmpty,  Screen::CalLearnLoaded,
-            Screen::CalBottleKey};
+            Screen::CalSpringTakeup, Screen::CalLearnEmpty,
+            Screen::CalLearnLoaded,  Screen::CalBottleKey};
+        if ((cursor_ == 6 || cursor_ == 7 || cursor_ == 8) &&
+            !store.cal.stroke_ok) {
+          copy(ignore_, sizeof(ignore_), "need stroke first");
+          break;
+        }
+        // Spring take-up is optional; uncalibrated operation uses the
+        // configured inrush delay without an additional spring allowance.
         startStage(kCal[cursor_]);
       }
       break;
     case Screen::CalPathClear:
       path_ok_[cursor_] = !path_ok_[cursor_];
       if (path_ok_[0] && path_ok_[1] && path_ok_[2]) {
-        if (calibrationBlockedByFault()) {
-          break;
+        if (cal_target_ == Screen::CalSeated) {
+          if (const char* why = seatedStartBlock()) {
+            path_ok_[0] = path_ok_[1] = path_ok_[2] = false;
+            door.cancel();
+            go(Screen::CalSeated);
+            seated_active_ = seated_candidate_ = false;
+            seated_marker_seen_ = false;
+            copy(calNote, sizeof(calNote), why);
+            break;
+          }
+          seated_active_ = true;
+          seated_backoff_ = door.closeMark();
+          seated_reference_ = !door.positionTrusted();
+          seated_powered_ = seated_marker_seen_ = seated_high_ = false;
+          seated_candidate_ = false;
+          seated_best_position_ = door.position();
+          copy(calNote, sizeof(calNote), "waiting for closing creep");
         }
         go(cal_target_);
         stage_t0_ = millis();
-        if (cal_target_ == Screen::CalDirection ||
-            cal_target_ == Screen::CalOpenMarker) {
+        if (cal_target_ == Screen::CalOpenMarker ||
+            cal_target_ == Screen::CalCloseMarker) {
+          close_reference_saved_ = cal_target_ == Screen::CalCloseMarker &&
+              !door.positionTrusted() && !door.limitBenchNo();
+          if (close_reference_saved_) {
+            if (!store.cal.open_marker_ok || !store.cal.close_marker_ok ||
+                !store.cal.close_edge_counts) {
+              copy(calNote, sizeof(calNote), "no saved geometry - calibrate OPEN first");
+              break;
+            }
+            close_reference_counts_ = store.cal.close_edge_counts;
+          }
+          startMarkerProbe(cal_target_ == Screen::CalOpenMarker);
+        } else if (cal_target_ == Screen::CalStroke) {
+          if (!store.cal.seated_ok || !store.cal.seated_counts ||
+              !store.cal.open_marker_ok || !store.cal.close_marker_ok ||
+              !store.cal.direction_ok || !store.cal.current_zero_ok || door.limitBenchNo() ||
+              door.bothMarks() || door.openMarkForced() || door.closeMarkForced() ||
+              !door.magnetOk() || !door.idle() ||
+              door.phase() == DoorPhase::Fault) {
+            copy(calNote, sizeof(calNote), "check seated calibration, sensor and switches");
+            break;
+          }
+          stroke_ready_ = false;
+          stroke_probe_ = door.openMark();
+          if (stroke_probe_) {
+            probe_n_ = 0; probe_spread_ = 0;
+            startMarkerProbe(true);
+          }
+          else if (!door.startRunToLimit(Travel::Open)) {
+            copy(calNote, sizeof(calNote), door.lastHint());
+            break;
+          }
+          stroke_move_ = door.running();
+          copy(calNote, sizeof(calNote), "moving to OPEN measurement edge");
+        } else if (cal_target_ == Screen::CalDirection) {
           door.startCreep(Travel::Open);
           door.holdCreep();
-        } else if (cal_target_ == Screen::CalCloseMarker ||
-                   cal_target_ == Screen::CalSeated) {
-          door.startCreep(Travel::Close);
-          door.holdCreep();
+        } else if (cal_target_ == Screen::CalSeated) {
+          if (seated_backoff_) {
+            startMarkerProbe(false);
+          } else {
+            door.startCreep(Travel::Close);
+            door.holdCreep();
+          }
         } else if (cal_target_ == Screen::CalSpringTakeup) {
           spring_pulse_start_ = door.position();
-          spring_pulse_running_ = door.startSpringTakeup();
-          copy(calNote, sizeof(calNote), spring_pulse_running_
-                   ? "watch spring stretch, not shaft travel" : door.lastHint());
+          spring_pulse_running_ = true;
+          spring_pulse_delta_ = -1;
+          pending_float_ = store.cal.spring_windup_ok
+                               ? store.cal.spring_windup_inches
+                               : 0.5f;
+          door.startCalPulse(Travel::Open, kSpringWindupDuty,
+                             kSpringWindupPulseMs);
+          go(Screen::CalSpringTakeup);
         } else if (cal_target_ == Screen::CalLearnEmpty ||
                    cal_target_ == Screen::CalLearnLoaded) {
-          memset(bin_n_, 0, sizeof(bin_n_));
-          memset(bin_sum_, 0, sizeof(bin_sum_));
-          memset(bin_sum2_, 0, sizeof(bin_sum2_));
-          memset(bin_peak_, 0, sizeof(bin_peak_));
-          learn_run_ = 0;
-          learn_dir_ = Travel::Close;
-          learn_acc_ = LoadTable{};
-          door.requestClose();
+          beginLearn();
+        } else if (cal_target_ == Screen::CalDriftRun) {
+          beginDrift();
         }
       }
       break;
@@ -1016,46 +1139,152 @@ void App::onPress() {
       door.cancel();
       go(Screen::CalMenu);
       break;
+    case Screen::CalSeated:
+      if (!seated_candidate_) break;
+      if (!door.positionTrusted() || !door.magnetOk()) {
+        seated_candidate_ = false;
+        copy(calNote, sizeof(calNote), "reference lost - repeat calibration");
+        break;
+      }
+      if (seated_by_stall_ && door.fault() == FaultId::MotionStall) {
+        door.acknowledgeFault();
+      }
+      if (!door.idle() || fabsf(door.amps()) >= kSeatedDecayAmps) {
+        copy(calNote, sizeof(calNote), "wait for current decay / clear fault");
+        break;
+      }
+      store.cal.seated_counts = seated_candidate_counts_;
+      copy(store.cal.seated_method, sizeof(store.cal.seated_method),
+           seated_by_stall_ ? "stall" : "current");
+      store.cal.seated_ok = true;
+      copy(calNote, sizeof(calNote), "seated accepted - Review to save");
+      go(Screen::CalMenu);
+      break;
     case Screen::CalStroke: {
-      const bool changed = !store.cal.stroke_ok ||
-                           store.settings.stroke_inches != store.pending.stroke_inches;
+      if (stroke_move_) {
+        door.cancel(); stroke_move_ = false; stroke_ready_ = false;
+        copy(calNote, sizeof(calNote), "measurement move stopped");
+        break;
+      }
+      if (stroke_edit_) { stroke_edit_ = stroke_edit_ == 1 ? 2 : 0; break; }
+      if (cursor_ == 0) {
+        stroke_gap_ = !stroke_gap_;
+        break;
+      }
+      if (cursor_ == 2) {
+        stroke_measurement_ = static_cast<int>(stroke_measurement_ * 16.0f + 0.5f) / 16.0f;
+        stroke_edit_ = 1;
+        break;
+      }
+      if (!store.cal.seated_ok || !store.cal.seated_counts) {
+        copy(ignore_, sizeof(ignore_), "complete Closed seated first");
+        break;
+      }
+      if (cursor_ == 1) {
+        cal_target_ = Screen::CalStroke;
+        path_ok_[0] = path_ok_[1] = path_ok_[2] = false;
+        go(Screen::CalPathClear);
+        break;
+      }
+      store.pending.stroke_inches = stroke_measurement_ / (stroke_gap_ ? 2.0f : 1.0f);
       store.settings.stroke_inches = store.pending.stroke_inches;
       store.cal.stroke_ok = store.settings.stroke_inches > 0.1f;
       store.cal.steps_per_inch = store.derivedStepsPerInch();
-      if (changed) {
-        store.cal.spring_windup_ok = false;
+      store.cal.spring_windup_ok = false;
+      store.markTablesStale();
+      go(Screen::CalMenu);
+      break;
+    }
+    case Screen::CalSpringTakeup: {
+      if (spring_pulse_running_ || door.running()) {
+        copy(ignore_, sizeof(ignore_), "wait for pulse");
+        break;
+      }
+      const int32_t spi = store.derivedStepsPerInch();
+      const float prev = store.cal.spring_windup_inches;
+      store.cal.spring_windup_inches = pending_float_;
+      store.cal.spring_windup_duty = kSpringWindupDuty;
+      store.cal.spring_windup_counts =
+          spi > 0 ? static_cast<int32_t>(pending_float_ * spi + 0.5f) : 0;
+      store.cal.spring_windup_ok =
+          pending_float_ > 0.01f && store.cal.stroke_ok && spi > 0;
+      if (store.cal.spring_windup_ok &&
+          fabsf(prev - pending_float_) > 0.01f) {
         store.markTablesStale();
       }
       go(Screen::CalMenu);
       break;
     }
-    case Screen::CalSpringTakeup: {
-      if (door.running()) {
-        door.cancel();
-        spring_pulse_running_ = false;
-        spring_test_ready_ = false;
-        copy(calNote, sizeof(calNote), "pulse canceled - PRESS to retry");
-        break;
+    case Screen::CalLearnEmpty:
+    case Screen::CalLearnLoaded: {
+      if (!learn_ready_ || !door.idle()) break;
+      if (fabsf(door.amps()) >= kSeatedDecayAmps) {
+        copy(calNote, sizeof(calNote), "wait for current decay before saving"); break;
       }
-      if (!spring_test_ready_) {
-        startStage(Screen::CalSpringTakeup);
-        break;
+      const bool loaded = screen_ == Screen::CalLearnLoaded;
+      CalRecord next = store.cal;
+      // Persist invalidation first: interruption must not arm a partial save.
+      if (loaded) store.cal.table_loaded_stale = true;
+      else { store.cal.table_empty_stale = true; store.cal.table_loaded_stale = true; }
+      const char* failed = nullptr;
+      if (!store.saveCal(store.cal)) failed = "cal flags";
+      else if (!store.saveSettings(store.settings)) failed = "settings";
+      else if (!store.saveTable(loaded, learn_acc_)) failed = loaded ? "loaded table" : "empty table";
+      if (failed) {
+        snprintf(calNote, sizeof(calNote), "save failed: %s; retry", failed); break;
       }
-      const int32_t counts = springTakeupCounts(pending_float_, store.derivedStepsPerInch());
-      if (counts < 0) {
-        copy(calNote, sizeof(calNote), "invalid measurement or stroke");
-        break;
+      if (loaded) { next.table_loaded_ok = true; next.table_loaded_stale = false; }
+      else {
+        next.table_empty_ok = true; next.table_empty_stale = false;
+        next.table_loaded_stale = true;
       }
-      store.cal.spring_windup_inches = pending_float_;
-      store.cal.spring_windup_counts = counts;
-      store.cal.spring_windup_duty = kSpringTakeupDuty;
-      store.cal.spring_windup_ok = true;
-      // A repeated measurement may follow a mechanical tension adjustment.
-      store.markTablesStale();
-      copy(calNote, sizeof(calNote), "spring accepted - Review to save");
+      next.profile_cruise = store.settings.pwm_max_duty;
+      next.profile_accel = store.settings.move_accel_ms;
+      next.profile_cruise_ms = store.settings.move_cruise_ms;
+      next.profile_decel = store.settings.move_decel_ms;
+      const CalRecord disabled = store.cal;
+      if (!store.saveCal(next)) {
+        store.cal = disabled;
+        copy(calNote, sizeof(calNote), "save failed - table disabled; retry"); break;
+      }
+      learn_ready_ = false;
       go(Screen::CalMenu);
       break;
     }
+    case Screen::CalDrift:
+      if (cursor_ == 0) startStage(Screen::CalDriftRun);
+      else if (cursor_ < 5 || cursor_ == 6) {
+        drift_stats_page_ = cursor_ == 6 ? 4 : cursor_ - 1; go(Screen::CalDriftStats);
+      } else {
+        const int32_t proposed = driftSuggestion();
+        if (!door.idle() || fabsf(door.amps()) >= kSeatedDecayAmps) break;
+        if (!proposed || proposed > store.settings.as5600_resync_drift_counts) {
+          copy(calNote, sizeof(calNote), "need baseline / review larger limit manually"); break;
+        }
+        const Settings previous = store.settings;
+        Settings next = previous; next.as5600_resync_drift_counts = proposed;
+        if (!store.saveSettings(next)) {
+          store.settings = store.pending = previous;
+          copy(calNote, sizeof(calNote), "window save failed - retry");
+        } else copy(calNote, sizeof(calNote), "reviewed window saved");
+      }
+      break;
+    case Screen::CalDriftStats:
+      go(Screen::CalDrift); break;
+    case Screen::CalDriftRun:
+      if (drift_active_) { door.cancel(); drift_active_ = false;
+        copy(calNote, sizeof(calNote), "cancelled - baseline unchanged"); break; }
+      if (drift_ready_ && door.idle() && fabsf(door.amps()) < kSeatedDecayAmps) {
+        const DriftRecord previous = store.drift;
+        store.drift.baseline[0] = drift_candidate_[0];
+        store.drift.baseline[1] = drift_candidate_[1];
+        store.drift.baseline_ok = true;
+        if (!store.saveDrift()) { store.drift = previous;
+          copy(calNote, sizeof(calNote), "baseline save failed - retry"); break; }
+        drift_ready_ = false; go(Screen::CalDrift);
+        copy(calNote, sizeof(calNote), "baseline saved; review window separately");
+      }
+      break;
     case Screen::CalReview:
       if (door.running()) {
         copy(ignore_, sizeof(ignore_), "motor running");
@@ -1088,8 +1317,6 @@ void App::onPress() {
         openEdit(EditField::JogDuty, store.pending.pwm_jog_duty);
       } else if (cursor_ == 4) {
         openEdit(EditField::AccelMs, store.pending.move_accel_ms);
-      } else if (cursor_ == 5) {
-        openEdit(EditField::CruiseMs, store.pending.move_cruise_ms);
       } else {
         openEdit(EditField::DecelMs, store.pending.move_decel_ms);
       }
@@ -1138,7 +1365,10 @@ void App::onPress() {
       }
       break;
     case Screen::SetNetwork:
-      openEdit(EditField::JoinTimeoutMs, store.pending.wifi_sta_timeout_ms);
+      if (cursor_ == 0) {
+        store.pending.networking_disabled = store.pending.networking_disabled == 1 ? 0 : 1;
+        setting_dirty_ = true;
+      } else openEdit(EditField::JoinTimeoutMs, store.pending.wifi_sta_timeout_ms);
       break;
     case Screen::SetEdit:
       acceptEdit();
@@ -1204,7 +1434,91 @@ void App::onPress() {
 }
 
 uint8_t App::markerProbeNeed() const {
-  return door.limitBenchNo() ? 1 : 3;
+  return door.limitBenchNo() || screen_ == Screen::CalStroke ? 1 : 3;
+}
+
+void App::startMarkerProbe(bool open_end) {
+  const bool marked = open_end ? door.openMark() : door.closeMark();
+  // Normal calibration must approach a released switch, including on entry.
+  probe_phase_ = marked && !door.limitBenchNo() ? ProbePhase::Backoff
+                                               : ProbePhase::Seek;
+  probe_backoff_start_ = door.position();
+  probe_backoff_ms_ = millis();
+  probe_released_ = false;
+  const bool opening = probe_phase_ == ProbePhase::Backoff ? !open_end : open_end;
+  copy(calNote, sizeof(calNote), probe_phase_ == ProbePhase::Backoff
+                                    ? "seeking switch release" : "seeking marker");
+  door.startCreep(opening ? Travel::Open : Travel::Close);
+}
+
+void App::updateMarkerProbe(bool open_end) {
+  if (probe_phase_ == ProbePhase::Idle) return;
+  if (!open_end && !close_reference_saved_ &&
+      !(screen_ == Screen::CalSeated && seated_reference_) &&
+      !door.limitBenchNo() && !door.positionTrusted()) {
+    door.cancel();
+    probe_phase_ = ProbePhase::Idle;
+    copy(calNote, sizeof(calNote), "reference lost - repeat CLOSE calibration");
+    return;
+  }
+  if (!door.running()) {
+    probe_phase_ = ProbePhase::Idle;
+    copy(calNote, sizeof(calNote), door.phase() == DoorPhase::Fault
+                                      ? faultName(door.fault()) : "stopped - repeat calibration");
+    return;
+  }
+  if (probe_phase_ == ProbePhase::Backoff && millis() - probe_backoff_ms_ >= 5000) {
+    door.cancel();
+    probe_phase_ = ProbePhase::Idle;
+    copy(calNote, sizeof(calNote), "release/clearance timeout - repeat");
+    return;
+  }
+  // Blanking and relay settling are not new approaches or engagements.
+  if (door.phase() != DoorPhase::Calibrating || !door.duty()) return;
+  const bool marked = open_end ? door.openMark() : door.closeMark();
+  if (probe_phase_ == ProbePhase::Backoff) {
+    const int64_t travel = std::abs(int64_t(door.position()) - probe_backoff_start_);
+    auto stopProbe = [&](const char* why) {
+      door.cancel();
+      probe_phase_ = ProbePhase::Idle;
+      copy(calNote, sizeof(calNote), why);
+    };
+    if (marked) {
+      probe_released_ = false;
+      if (travel >= kMarkerBackoffCounts) {
+        stopProbe("marker not released: 1600 count cap");
+      }
+      return;
+    }
+    if (!probe_released_) {
+      if (travel > kMarkerBackoffCounts) {
+        stopProbe("release beyond 1600 count cap");
+        return;
+      }
+      probe_released_ = true;
+      probe_release_position_ = door.position();
+      copy(calNote, sizeof(calNote), "clearing released switch: 40 counts");
+    }
+    if (travel > kMarkerBackoffCounts + kMarkerClearanceCounts) {
+      stopProbe("clearance beyond 1640 count cap");
+      return;
+    }
+    if (std::abs(int64_t(door.position()) - probe_release_position_) < kMarkerClearanceCounts) return;
+    door.cancel();
+    probe_phase_ = ProbePhase::Seek;
+    copy(calNote, sizeof(calNote), "reapproaching marker");
+    door.startCreep(open_end ? Travel::Open : Travel::Close);
+    return;
+  }
+  if (!marked) return;
+  probe_edge_[probe_n_++] = door.position();
+  door.cancel();
+  if (probe_n_ >= markerProbeNeed()) {
+    probe_phase_ = ProbePhase::Idle;
+    finishProbe(open_end);
+  } else {
+    startMarkerProbe(open_end);
+  }
 }
 
 void App::finishProbe(bool open_end) {
@@ -1229,17 +1543,42 @@ void App::finishProbe(bool open_end) {
     probe_n_ = 0;
     return;
   }
+  if (screen_ == Screen::CalStroke) {
+    door.setOriginHere();
+    door.cancel();
+    stroke_move_ = false;
+    stroke_ready_ = true;
+    copy(calNote, sizeof(calNote), "OPEN edge ready - measure now");
+    return;
+  }
   const int32_t mean = static_cast<int32_t>(sum / probe_n_);
-  store.cal.stroke_ok = false;
-  store.cal.spring_windup_ok = false;
-  store.markTablesStale();
+  // The final accepted probe pairs a debounced release with its return press.
+  // Capture the local offset before changing the encoder's coordinate origin.
+  const int64_t release_offset = int64_t(probe_release_position_) - door.position();
+  const bool release_valid = probe_released_ && !door.limitBenchNo() &&
+      !door.openMarkForced() && !door.closeMarkForced() &&
+      std::abs(release_offset) <= kMarkerBackoffCounts;
   if (open_end) {
     door.setOriginHere();
     store.cal.open_marker_ok = true;
+    store.cal.open_release_ok = release_valid;
+    store.cal.open_release_offset = release_valid ? static_cast<int32_t>(release_offset) : 0;
+    store.cal.close_release_ok = false;
     store.cal.open_spread = probe_spread_;
     (void)mean;
   } else {
-    store.cal.close_edge_counts = door.position();
+    if (!close_reference_saved_ && !door.limitBenchNo() && !door.positionTrusted()) {
+      door.cancel();
+      copy(calNote, sizeof(calNote), "reference lost - repeat CLOSE calibration");
+      return;
+    }
+    if (close_reference_saved_) {
+      door.setKnownPosition(close_reference_counts_);
+    } else {
+      store.cal.close_edge_counts = door.position();
+    }
+    store.cal.close_release_ok = release_valid;
+    store.cal.close_release_offset = release_valid ? static_cast<int32_t>(release_offset) : 0;
     store.cal.close_marker_ok = true;
     store.cal.close_spread = probe_spread_;
   }
@@ -1247,146 +1586,460 @@ void App::finishProbe(bool open_end) {
   go(Screen::CalMenu);
 }
 
+const char* App::learnStartBlock() const {
+  if (door.limitBenchNo() || door.openMarkForced() || door.closeMarkForced() || door.bothMarks())
+    return "check physical marker inputs";
+  if (!door.idle()) return "stop / acknowledge fault first";
+  if (!store.cal.current_zero_ok || !store.cal.jitter_ok || !store.cal.direction_ok)
+    return "calibrate baselines and direction first";
+  if (!store.cal.stroke_ok || !store.cal.open_marker_ok || !store.cal.close_marker_ok ||
+      !store.cal.close_edge_counts) return "calibrate markers and stroke first";
+  if (!door.magnetOk()) return "healthy encoder required";
+  const int sign = store.cal.close_edge_counts > 0 ? 1 : -1;
+  const int64_t span = std::abs(int64_t(store.cal.close_edge_counts));
+  const int64_t open_release = int64_t(store.cal.open_release_offset) * sign;
+  const int64_t close_release = -int64_t(store.cal.close_release_offset) * sign;
+  if (!store.cal.open_release_ok || !store.cal.close_release_ok ||
+      open_release < 0 || close_release < 0 || open_release > 1600 || close_release > 1600 ||
+      open_release >= span || close_release >= span)
+    return "calibrate both release edges first";
+  if (!door.positionTrusted() && !door.departureReady())
+    return "establish position in Diagnostics first";
+  if (!door.runLimitProfileReady()) return "wait for stable encoder";
+  if (!store.settings.move_timeout_ms || !store.settings.pwm_min_duty ||
+      store.settings.pwm_max_duty > kPwmMaxDuty ||
+      store.settings.pwm_max_duty < store.settings.pwm_min_duty ||
+      store.settings.pwm_creep_duty > store.settings.pwm_max_duty ||
+      store.settings.pwm_creep_duty < store.settings.pwm_min_duty)
+    return "check motion settings";
+  if (screen_ == Screen::CalLearnLoaded && !store.tablesArmed())
+    return "calibrate empty table first";
+  return nullptr;
+}
+
+void App::stopLearn(const char* why) {
+  door.cancel();
+  learn_active_ = learn_ready_ = false;
+  drift_active_ = drift_ready_ = false;
+  copy(calNote, sizeof(calNote), why);
+}
+
+bool App::launchLearn(Travel dir) {
+  learn_dir_ = dir;
+  learn_released_ = false;
+  learn_start_counts_ = door.encoderCounts();
+  learn_departure_ms_ = millis();
+  learn_pass_span_ = std::abs(int64_t(store.cal.close_edge_counts));
+  if (!learn_preparing_ && !(dir == Travel::Close ? door.openMark() : door.closeMark())) {
+    stopLearn("source already clear - re-reference"); return false;
+  }
+  if (!learn_preparing_)
+    copy(calNote, sizeof(calNote), dir == Travel::Close
+         ? "depart OPEN - waiting for release" : "depart CLOSE - waiting for release");
+  memset(learn_seen_, 0, sizeof(learn_seen_));
+  learn_sample_ms_ = millis();
+  if (!door.startRunToLimit(dir) || !door.running()) {
+    stopLearn(door.lastHint());
+    return false;
+  }
+  return true;
+}
+
+void App::beginLearn() {
+  learn_bound_stop_ = false;
+  learn_active_ = learn_ready_ = false;
+  drift_active_ = drift_ready_ = false;
+  if (const char* why = learnStartBlock()) { stopLearn(why); return; }
+  memset(bin_n_, 0, sizeof(bin_n_));
+  memset(bin_sum_, 0, sizeof(bin_sum_));
+  memset(bin_sum2_, 0, sizeof(bin_sum2_));
+  memset(bin_peak_, 0, sizeof(bin_peak_));
+  memset(learn_coverage_, 0, sizeof(learn_coverage_));
+  learn_acc_ = LoadTable{};
+  learn_run_ = 0;
+  learn_active_ = learn_preparing_ = true;
+  learn_pause_ms_ = 0;
+  copy(calNote, sizeof(calNote), "positioning - samples excluded");
+  // Even an already-active OPEN switch is not necessarily its press edge.
+  // Depart it and return before counting the first full measured traversal.
+  launchLearn(door.openMark() ? Travel::Close : Travel::Open);
+}
+
 void App::updateLearn() {
-  if (screen_ != Screen::CalLearnEmpty && screen_ != Screen::CalLearnLoaded) {
+  if ((screen_ != Screen::CalLearnEmpty && screen_ != Screen::CalLearnLoaded) ||
+      !learn_active_) return;
+  if (door.fault() != FaultId::None && door.fault() != FaultId::PositionUnknown) {
+    stopLearn(faultName(door.fault())); return;
+  }
+  if (door.limitBenchNo() || door.openMarkForced() || door.closeMarkForced() ||
+      door.bothMarks() || !door.magnetOk()) {
+    stopLearn("sensor / physical marker input lost"); return;
+  }
+  if (learn_pause_ms_) {
+    if (door.running()) { stopLearn("unexpected motion during pause"); return; }
+    if (millis() - learn_pause_ms_ < 750) return;
+    learn_pause_ms_ = 0;
+    launchLearn(learn_dir_ == Travel::Close ? Travel::Open : Travel::Close);
     return;
   }
-  if (door.fault() != FaultId::None &&
-      door.fault() != FaultId::PositionUnknown) {
-    copy(calNote, sizeof(calNote), "trip - run discarded");
-    door.cancel();
-    go(Screen::CalMenu);
+  const bool source = learn_dir_ == Travel::Close ? door.openMark() : door.closeMark();
+  const bool target = learn_dir_ == Travel::Close ? door.closeMark() : door.openMark();
+  // Preparation may start past a marker (for example at seated CLOSE).
+  // A bounded arrival at a real edge restores the reference even when the
+  // diagnostic approach rejected the old position estimate on arrival.
+  if (!door.positionTrusted() && !door.referencing() &&
+      !(door.idle() && target && (learn_preparing_ || learn_released_))) {
+    stopLearn("position reference lost"); return;
+  }
+  const int sign = (store.cal.close_edge_counts > 0 ? 1 : -1) *
+                   (learn_dir_ == Travel::Close ? 1 : -1);
+  int64_t progress = (int64_t(door.encoderCounts()) - learn_start_counts_) * sign;
+  const int64_t span = std::abs(int64_t(store.cal.close_edge_counts));
+  const int64_t tolerance = std::max<int32_t>(40, store.settings.marker_probe_tolerance_counts);
+  if (!learn_preparing_ && !learn_released_) {
+    // Bound the entire departure before resetting its counter at release.
+    if (progress > 1600) { stopLearn("source release travel cap"); return; }
+    if (millis() - learn_departure_ms_ > 5000) { stopLearn("source release timeout"); return; }
+    if (!source) {
+      if (!door.duty() || door.phase() != DoorPhase::RunLimit || progress <= 0 || target) {
+        stopLearn("release without departure motion"); return;
+      }
+      const int32_t coordinate = learn_dir_ == Travel::Close
+          ? store.cal.open_release_offset
+          : store.cal.close_edge_counts + store.cal.close_release_offset;
+      const int32_t destination = learn_dir_ == Travel::Close ? store.cal.close_edge_counts : 0;
+      learn_pass_span_ = (int64_t(destination) - coordinate) * sign;
+      door.setKnownPosition(coordinate);
+      learn_start_counts_ = door.encoderCounts();
+      progress = 0;
+      learn_released_ = true;
+      copy(calNote, sizeof(calNote), "release referenced - measuring to marker");
+    } else if (!door.running()) {
+      stopLearn("stopped before source release"); return;
+    }
+  } else if (learn_preparing_) {
+    if (!source) learn_released_ = true;
+    if (source && progress > 1600) { stopLearn("source marker failed to release"); return; }
+  } else if (source) {
+    stopLearn("source switch re-tripped"); return;
+  }
+  // Full-speed travel through the spring coupling is not a slow probe's
+  // repeatability measurement. Round 0.5% up to whole encoder counts.
+  const int64_t travel_tolerance = std::max(tolerance, (learn_pass_span_ + 199) / 200);
+  const int64_t upper_bound = !learn_preparing_ && !learn_released_ ? 1600
+      : learn_pass_span_ + travel_tolerance + (learn_preparing_ ? 1600 : 0);
+  if (progress < -tolerance || progress > upper_bound) {
+    learn_bound_stop_ = true;
+    learn_stop_progress_ = progress;
+    learn_stop_span_ = learn_pass_span_;
+    learn_stop_bound_ = progress < -tolerance ? -tolerance : upper_bound;
+    learn_stop_open_ = door.openMark();
+    learn_stop_close_ = door.closeMark();
+    stopLearn(progress < -tolerance ? "encoder moved backward" : "saved travel cap exceeded");
     return;
   }
-  if (!door.running() && learn_run_ < 6 && door.idle()) {
-    // collect finished one way
-    if (learn_run_ > 0 || door.lastEvent() == FaultId::None) {
-      // merge this direction into learn_acc_
-      LoadBin* dst = learn_dir_ == Travel::Close ? learn_acc_.close
-                                                 : learn_acc_.open;
-      for (int b = 0; b < kBinCount; ++b) {
-        if (bin_n_[b] < 3) {
-          continue;
-        }
-        const float n = static_cast<float>(bin_n_[b]);
-        const float mean = bin_sum_[b] / n;
-        const float var = bin_sum2_[b] / n - mean * mean;
-        const float sig = var > 0 ? sqrtf(var) : 0.02f;
-        dst[b].mean = mean;
-        dst[b].sigma = sig;
-        dst[b].peak = bin_peak_[b];
-        float trip = dst[b].peak * 1.20f;
-        if (mean + 6 * sig > trip) {
-          trip = mean + 6 * sig;
-        }
-        if (mean + 0.15f > trip) {
-          trip = mean + 0.15f;
-        }
-        dst[b].trip = trip;
-        dst[b].valid = true;
-      }
+  if (!door.running()) {
+    if (!door.idle() || !target || !learn_released_ || progress <= 0) {
+      stopLearn("stopped before destination marker"); return;
     }
-    memset(bin_n_, 0, sizeof(bin_n_));
-    memset(bin_sum_, 0, sizeof(bin_sum_));
-    memset(bin_sum2_, 0, sizeof(bin_sum2_));
-    memset(bin_peak_, 0, sizeof(bin_peak_));
-    if (learn_run_ >= 6) {
-      learn_acc_.runs = 3;
-      const bool loaded = screen_ == Screen::CalLearnLoaded;
-      store.saveTable(loaded, learn_acc_);
-      if (loaded) {
-        store.cal.table_loaded_ok = true;
-        store.cal.table_loaded_stale = false;
-      } else {
-        store.cal.table_empty_ok = true;
-        store.cal.table_empty_stale = false;
-      }
-      store.cal.profile_cruise = store.settings.pwm_max_duty;
-      store.cal.profile_accel = store.settings.move_accel_ms;
-      store.cal.profile_cruise_ms = store.settings.move_cruise_ms;
-      store.cal.profile_decel = store.settings.move_decel_ms;
-      door.cancel();
-      go(Screen::CalMenu);
-      return;
+    if (!learn_preparing_ && std::abs(progress - learn_pass_span_) > travel_tolerance) {
+      learn_bound_stop_ = true;
+      learn_stop_progress_ = progress;
+      learn_stop_span_ = learn_pass_span_;
+      learn_stop_bound_ = progress < learn_pass_span_ ? learn_pass_span_ - travel_tolerance
+                                                    : learn_pass_span_ + travel_tolerance;
+      learn_stop_open_ = door.openMark();
+      learn_stop_close_ = door.closeMark();
+      stopLearn("release-to-marker span mismatch"); return;
     }
-    learn_dir_ = (learn_run_ % 2 == 0) ? Travel::Close : Travel::Open;
-    learn_run_++;
-    if (learn_dir_ == Travel::Close) {
-      door.requestClose();
+    door.setKnownPosition(learn_dir_ == Travel::Open ? 0 : store.cal.close_edge_counts);
+    if (learn_preparing_) {
+      if (learn_dir_ == Travel::Open) {
+        learn_preparing_ = false;
+        copy(calNote, sizeof(calNote), "OPEN edge found; starting measured passes");
+      }
     } else {
-      door.requestOpen();
+      // Require contiguous coverage of the central 80% on EVERY pass.
+      // Departure regions excluded by inrush remain explicitly unlearned.
+      for (int b = kBinCount / 10; b < kBinCount - kBinCount / 10; ++b) {
+        if (!learn_seen_[b]) { stopLearn("incomplete coverage - run discarded"); return; }
+      }
+      ++learn_run_;
+      if (learn_run_ == 6) {
+        for (int d = 0; d < 2; ++d) {
+          LoadBin* dst = d == 0 ? learn_acc_.close : learn_acc_.open;
+          for (int b = 0; b < kBinCount; ++b) {
+            if (bin_n_[d][b] < 3) continue;
+            const float mean = bin_sum_[d][b] / bin_n_[d][b];
+            const float var = bin_sum2_[d][b] / bin_n_[d][b] - mean * mean;
+            dst[b].mean = mean;
+            dst[b].sigma = sqrtf(std::max(0.0f, var));
+            dst[b].peak = bin_peak_[d][b];
+            dst[b].trip = std::max(dst[b].peak * 1.2f,
+                                  std::max(mean + 6 * dst[b].sigma, mean + 0.15f));
+            if (!std::isfinite(dst[b].trip) || dst[b].trip >= kOvercurrentTripAmps) {
+              stopLearn("baseline too high for safe threshold"); return;
+            }
+            dst[b].valid = true;
+            ++learn_coverage_[d];
+          }
+        }
+        learn_acc_.runs = 3;
+        learn_acc_.profile_tag = kLoadProfileTag;
+        learn_active_ = false;
+        learn_ready_ = true;
+        copy(calNote, sizeof(calNote), "3 passes each way; PRESS saves table");
+        return;
+      }
+      snprintf(calNote, sizeof(calNote), "%u of 6 traversals complete", learn_run_);
     }
+    learn_pause_ms_ = millis();
+    return;
   }
-  if (door.running()) {
-    const int b = door.binIndex();
-    const float a = fabsf(door.amps());
-    bin_n_[b]++;
-    bin_sum_[b] += a;
-    bin_sum2_[b] += a * a;
-    if (a > bin_peak_[b]) {
-      bin_peak_[b] = a;
+  if (learn_preparing_ || !learn_released_ || door.referencing()) return;
+  if (door.phase() == DoorPhase::RunLimit && door.direction() != learn_dir_) {
+    stopLearn("unexpected direction - run discarded"); return;
+  }
+  if (door.phase() != DoorPhase::RunLimit || !door.duty() || source || target ||
+      door.pwmOnMs() < store.springInrushSkipMs() || millis() - learn_sample_ms_ < 20) return;
+  learn_sample_ms_ = millis();
+  const int64_t pos = int64_t(door.position()) * (store.cal.close_edge_counts > 0 ? 1 : -1);
+  const int32_t windup = store.springWindupCounts();
+  if (pos < 0 || pos > span ||
+      (learn_dir_ == Travel::Close ? pos < windup : span - pos < windup)) return;
+  const int b = door.binIndex();
+  const int d = learn_dir_ == Travel::Close ? 0 : 1;
+  const float a = fabsf(door.amps());
+  if (!std::isfinite(a)) { stopLearn("invalid current sample"); return; }
+  ++bin_n_[d][b];
+  bin_sum_[d][b] += a;
+  bin_sum2_[d][b] += a * a;
+  bin_peak_[d][b] = std::max(bin_peak_[d][b], a);
+  learn_seen_[b] = true;
+}
+
+const char* App::seatedStartBlock() const {
+  if (door.limitBenchNo()) return "disable NO bench switch mode first";
+  if (door.phase() == DoorPhase::Fault) return "acknowledge fault in Status first";
+  if (!door.idle()) return "stop the motor first";
+  if (!store.cal.current_zero_ok || !store.cal.jitter_ok)
+    return "calibrate current zero and jitter first";
+  if (!store.cal.direction_ok) return "verify motor direction first";
+  if (!store.cal.open_marker_ok || !store.cal.close_marker_ok ||
+      !store.cal.close_edge_counts) return "calibrate both markers first";
+  if (!door.positionTrusted() && !door.closeMark())
+    return "establish position in Diagnostics first";
+  if (!door.magnetOk()) return "healthy encoder required";
+  if (door.bothMarks() || door.openMarkForced() || door.closeMarkForced())
+    return "check physical marker inputs";
+  if (store.settings.pwm_creep_duty < store.settings.pwm_min_duty ||
+      !store.settings.pwm_creep_duty || store.settings.pwm_creep_duty > kPwmMaxDuty)
+    return "creep must allow stall detection";
+  if (!std::isfinite(store.settings.snug_amps) || store.settings.snug_amps <= 0 ||
+      store.settings.snug_amps >= kOvercurrentTripAmps)
+    return "snug current must be below hard trip";
+  return nullptr;
+}
+
+void App::captureSeated(bool by_stall) {
+  seated_candidate_counts_ = door.position();
+  seated_by_stall_ = by_stall;
+  seated_candidate_ = true;
+  seated_active_ = false;
+  door.cancel(); // PWM off; a stall fault stays latched until confirmation.
+  copy(calNote, sizeof(calNote), "check door seated; PRESS accepts");
+}
+
+void App::updateSeated() {
+  const bool was_active = seated_active_;
+  updateSeatedMotion();
+  if (was_active && !seated_active_) {
+    copy(seated_stop_reason_, sizeof(seated_stop_reason_),
+         seated_candidate_ ? (seated_by_stall_ ? "encoder stalled" : "snug current limit")
+                           : calNote);
+    if (door.fault() == FaultId::HardOvercurrent) {
+      seated_current_stop_ = true;
+      seated_stop_limit_ = kOvercurrentTripAmps;
+    }
+    if (seated_current_stop_) seated_stop_amps_ = fabsf(door.amps());
+  }
+}
+
+void App::updateSeatedMotion() {
+  if (seated_candidate_ && (!door.positionTrusted() || !door.magnetOk())) {
+    seated_candidate_ = false;
+    copy(calNote, sizeof(calNote), "reference lost - repeat calibration");
+  }
+  if (!seated_active_) return;
+  if (door.phase() == DoorPhase::Fault) {
+    if (door.fault() == FaultId::MotionStall && seated_powered_ &&
+        seated_marker_seen_ && door.direction() == Travel::Close &&
+        door.positionTrusted() && door.magnetOk()) {
+      captureSeated(true);
+    } else {
+      seated_active_ = false;
+      copy(calNote, sizeof(calNote), door.fault() == FaultId::SensorFault
+                                       ? door.lastHint() : faultName(door.fault()));
+    }
+    return;
+  }
+  if ((!door.positionTrusted() && !seated_reference_) || !door.magnetOk()) {
+    door.cancel();
+    seated_active_ = false;
+    copy(calNote, sizeof(calNote), "reference lost - repeat calibration");
+    return;
+  }
+  if (door.limitBenchNo() || door.openMarkForced() || door.closeMarkForced() ||
+      door.bothMarks()) {
+    door.cancel();
+    seated_active_ = false;
+    copy(calNote, sizeof(calNote), "check physical marker inputs - not accepted");
+    return;
+  }
+  if (seated_backoff_) {
+    // Share the marker probe's release, clearance, timeout and travel bounds.
+    updateMarkerProbe(false);
+    if (seated_reference_ && !door.positionTrusted() && probe_released_ &&
+        probe_phase_ != ProbePhase::Idle && store.cal.close_release_ok) {
+      const int64_t sign = store.cal.close_edge_counts < 0 ? -1 : 1;
+      const int64_t release = -sign * int64_t(store.cal.close_release_offset);
+      if (release >= 0 && release <= kMarkerBackoffCounts &&
+          release < std::abs(int64_t(store.cal.close_edge_counts))) {
+        const int32_t before = door.position();
+        // Preserve motion since the captured release edge and all probe deltas.
+        door.setKnownPosition(store.cal.close_edge_counts + store.cal.close_release_offset +
+                              (before - probe_release_position_));
+        const int32_t shift = door.position() - before;
+        probe_backoff_start_ += shift;
+        probe_release_position_ += shift;
+      }
+    }
+    if (probe_phase_ == ProbePhase::Idle) {
+      seated_active_ = false;
+    } else if (probe_phase_ == ProbePhase::Seek) {
+      probe_phase_ = ProbePhase::Idle;
+      seated_backoff_ = false;
+      seated_return_start_ = door.position();
+      seated_return_bound_ = std::abs(int64_t(door.position()) - probe_backoff_start_) + 800;
+      seated_return_ms_ = millis();
+      seated_best_position_ = door.position();
+      door.holdCreep(); // Continue beyond the fresh CLOSE edge to seat.
+    }
+    return;
+  }
+  if (seated_reference_ &&
+      (millis() - seated_return_ms_ >= 5000 ||
+       std::abs(int64_t(door.position()) - seated_return_start_) > seated_return_bound_)) {
+    door.cancel();
+    seated_active_ = false;
+    copy(calNote, sizeof(calNote), "CLOSE reference return limit - not accepted");
+    return;
+  }
+  // running() includes PWM blanking and relay settle; those cannot seat a door.
+  if (door.phase() != DoorPhase::Calibrating || !door.duty()) return;
+  const uint32_t now = millis();
+  const int64_t sign = store.cal.close_edge_counts < 0 ? -1 : 1;
+  const int32_t tolerance = store.settings.as5600_min_progress_counts > 8
+                               ? store.settings.as5600_min_progress_counts : 8;
+  if (!seated_powered_) seated_best_position_ = door.position();
+  if (door.direction() != Travel::Close ||
+      sign * (int64_t(door.position()) - seated_best_position_) < -tolerance) {
+    door.cancel();
+    door.setTrusted(false);
+    seated_active_ = false;
+    copy(calNote, sizeof(calNote), "wrong direction - repeat direction check");
+    return;
+  }
+  if (sign * (int64_t(door.position()) - seated_best_position_) > 0)
+    seated_best_position_ = door.position();
+  if (!seated_powered_) {
+    seated_powered_ = true;
+    seated_powered_ms_ = now;
+    copy(calNote, sizeof(calNote), "seeking close marker");
+  }
+  if (door.closeMark() && !door.closeMarkForced() && !seated_marker_seen_) {
+    if (seated_reference_) {
+      door.setKnownPosition(store.cal.close_edge_counts);
+      seated_best_position_ = door.position();
+      seated_reference_ = false;
+    }
+    seated_marker_seen_ = true;
+    seated_marker_ms_ = now;
+    copy(calNote, sizeof(calNote), "monitoring seating after close marker");
+  }
+  if (!seated_marker_seen_ && door.positionTrusted() && sign * int64_t(door.position()) >
+      sign * int64_t(store.cal.close_edge_counts) +
+          std::max<int32_t>(0, store.settings.travel_cap_counts)) {
+    door.cancel();
+    seated_active_ = false;
+    copy(calNote, sizeof(calNote), "close marker travel cap - not accepted");
+    return;
+  }
+  if (seated_marker_seen_ && now - seated_marker_ms_ >= kSeatedAfterMarkerMs) {
+    door.cancel();
+    seated_active_ = false;
+    copy(calNote, sizeof(calNote), "seat timeout after marker - not accepted");
+    return;
+  }
+  const bool high = now - seated_powered_ms_ >= kSeatedInrushMs &&
+      fabsf(door.amps()) >= store.settings.snug_amps;
+  if (!high) {
+    seated_high_ = false;
+  } else if (!seated_high_) {
+    seated_high_ = true;
+    seated_high_ms_ = now;
+  } else if (now - seated_high_ms_ >= kSeatedCurrentHoldMs) {
+    seated_current_stop_ = true;
+    seated_stop_limit_ = store.settings.snug_amps;
+    if (seated_marker_seen_) {
+      captureSeated(false);
+    } else {
+      door.cancel();
+      seated_active_ = false;
+      copy(calNote, sizeof(calNote), "current before close marker - not accepted");
     }
   }
 }
 
 void App::updateCal() {
-  if (screen_ == Screen::CalSpringTakeup && spring_pulse_running_ && !door.running()) {
-    spring_pulse_running_ = false;
-    spring_test_ready_ = door.springTakeupComplete() && door.idle();
-    spring_pulse_delta_ = static_cast<int64_t>(door.position()) - spring_pulse_start_;
-    if (spring_pulse_delta_ < 0) spring_pulse_delta_ = -spring_pulse_delta_;
-    copy(calNote, sizeof(calNote), spring_test_ready_
-             ? "enter measured spring stretch" :
-             door.phase() == DoorPhase::Fault ? faultName(door.fault()) : door.lastHint());
+  if (screen_ == Screen::CalStroke && stroke_move_) {
+    if (stroke_probe_) updateMarkerProbe(true);
+    if (stroke_move_ && !door.running()) {
+      stroke_move_ = false;
+      stroke_ready_ = !stroke_probe_ && door.idle() && door.openMark() &&
+          !door.bothMarks() && door.magnetOk() && door.positionTrusted();
+      if (stroke_ready_) door.setOriginHere();
+      copy(calNote, sizeof(calNote), stroke_ready_ ? "OPEN edge ready - measure now" :
+          (door.phase() == DoorPhase::Fault ? faultName(door.fault()) : "move incomplete - check OPEN"));
+    }
   }
   if (screen_ == Screen::CalJitter && door.idle()) {
     door.sampleJitter(jitter_min_, jitter_max_);
   }
-  if (screen_ == Screen::CalOpenMarker && door.openMark() && door.running()) {
-    if (probe_n_ < 6) {
-      probe_edge_[probe_n_++] = door.position();
-    }
-    door.cancel();
-    if (probe_n_ >= markerProbeNeed()) {
-      finishProbe(true);
-    } else {
-      door.startCreep(Travel::Open);
-    }
-  }
-  if (screen_ == Screen::CalCloseMarker && door.closeMark() && door.running()) {
-    if (probe_n_ < 6) {
-      probe_edge_[probe_n_++] = door.position();
-    }
-    door.cancel();
-    if (probe_n_ >= markerProbeNeed()) {
-      finishProbe(false);
-    } else {
-      door.startCreep(Travel::Close);
-    }
-  }
-  if (screen_ == Screen::CalSeated && door.running()) {
-    if (door.closeMark() && fabsf(door.amps()) >= store.settings.snug_amps) {
-      store.cal.seated_counts = door.position();
-      copy(store.cal.seated_method, sizeof(store.cal.seated_method), "current");
-      store.cal.seated_ok = true;
-      door.cancel();
-      go(Screen::CalMenu);
-    } else if (door.phase() == DoorPhase::Fault &&
-               door.fault() == FaultId::MotionStall) {
-      store.cal.seated_counts = door.position();
-      copy(store.cal.seated_method, sizeof(store.cal.seated_method), "stall");
-      store.cal.seated_ok = true;
-      door.acknowledgeFault();
-      go(Screen::CalMenu);
-    }
-  }
+  if (screen_ == Screen::CalOpenMarker) updateMarkerProbe(true);
+  if (screen_ == Screen::CalCloseMarker) updateMarkerProbe(false);
+  if (screen_ == Screen::CalSeated) updateSeated();
   if (screen_ == Screen::CalDirection && door.running()) {
     door.holdCreep();
     if (millis() - stage_t0_ > 1200) {
       door.cancel();
     }
   }
+  if (screen_ == Screen::CalSpringTakeup && spring_pulse_running_ &&
+      door.idle()) {
+    spring_pulse_running_ = false;
+    int32_t d = door.position() - spring_pulse_start_;
+    if (d < 0) {
+      d = -d;
+    }
+    spring_pulse_delta_ = d;
+    const int32_t spi = store.derivedStepsPerInch();
+    if (spi > 0 && d > 0) {
+      pending_float_ = static_cast<float>(d) / static_cast<float>(spi);
+    }
+  }
   updateLearn();
+  updateDrift();
 }
 
 void App::clearDiagInject() {
@@ -1444,15 +2097,41 @@ BottleKeySensor::State App::effectiveKey() const {
 }
 
 void App::pollTriggers() {
-  const bool enabled = screen_ == Screen::Status && owner_ == MotorOwner::Som && !somBlocked();
-  const auto action = rocker_control_.update(
-      open_rocker, close_rocker, enabled, door.running(),
-      door.commandDirection() == Travel::Open, millis());
+  const bool open_edge = open_rocker && !last_open_rocker_;
+  const bool close_edge = close_rocker && !last_close_rocker_;
   last_open_rocker_ = open_rocker;
   last_close_rocker_ = close_rocker;
-  if (!enabled) {
+  if (door.recovering()) {
+    last_key_ = effectiveKey(); return;
+  }
+  if (door.phase() == DoorPhase::Fault) {
+    // Consume every input edge, including rejected acknowledgements. A held
+    // rocker must not acknowledge later merely because the condition clears.
     last_key_ = effectiveKey();
+    if ((open_edge || close_edge) && !(open_rocker && close_rocker) &&
+        door.acknowledgeOperatorFault()) {
+      goStatus();
+      rocker_retry_pending_ = true;
+      copy(ignore_, sizeof(ignore_), "acknowledged; release then press to retry");
+    }
     return;
+  }
+  if (owner_ != MotorOwner::Som) {
+    last_key_ = effectiveKey(); return;
+  }
+  if (rocker_retry_pending_) {
+    last_key_ = effectiveKey();
+    if (!(open_edge || close_edge) || (open_rocker && close_rocker)) return;
+    // Calibration prerequisites still apply. Never queue a delayed restart.
+    if (!store.somReady()) return;
+    if (!door.positionTrusted() && !door.departureReady()) {
+      if (door.startReference()) rocker_retry_pending_ = false;
+      return;
+    }
+    rocker_retry_pending_ = false;
+  }
+  if (somBlocked()) {
+    last_key_ = effectiveKey(); return;
   }
 
   const BottleKeySensor::State ks = effectiveKey();
@@ -1472,20 +2151,15 @@ void App::pollTriggers() {
   }
   last_key_ = ks;
 
-  switch (action) {
-    case RockerControl::Action::Open: door.requestRocker(Travel::Open); return;
-    case RockerControl::Action::Close: door.requestRocker(Travel::Close); return;
-    case RockerControl::Action::Stop: door.requestControlledStop(false); return;
-    case RockerControl::Action::FastStop: door.requestControlledStop(true); return;
-    case RockerControl::Action::ConflictStop: door.cancel(); return;
-    case RockerControl::Action::None: break;
-  }
-  // A bottle-key change cannot override a manual move or held switch.
-  if (open_rocker || close_rocker || door.rockerMotion()) return;
-
   bool want_open = false;
   bool want_close = false;
-  if (key_open) {
+  if (open_edge && close_edge) {
+    want_open = true;
+  } else if (open_edge) {
+    want_open = true;
+  } else if (close_edge) {
+    want_close = true;
+  } else if (key_open) {
     want_open = true;
   } else if (key_close) {
     want_close = true;
@@ -1515,7 +2189,7 @@ void App::pollTriggers() {
   }
 }
 
-void App::pollMomentary(bool down, DebouncedInput& input,
+void App::pollMomentary(bool down, bool& last, uint32_t& edge_ms,
                         uint32_t& down_ms, bool& hold_sent, bool revert_turn) {
   const uint32_t now = millis();
   const uint32_t db = store.settings.switch_debounce_ms;
@@ -1528,8 +2202,13 @@ void App::pollMomentary(bool down, DebouncedInput& input,
     hold_max = kEc11HoldMaxMs;
   }
 
-  if (input.update(down, now, db)) {
-    if (input.pressed) {
+  if (down != last) {
+    if (now - edge_ms < db) {
+      return;
+    }
+    last = down;
+    edge_ms = now;
+    if (down) {
       down_ms = now;
       hold_sent = false;
       if (revert_turn) {
@@ -1550,7 +2229,8 @@ void App::pollMomentary(bool down, DebouncedInput& input,
     return;
   }
 
-  if (input.pressed && !hold_sent) {
+  edge_ms = now;
+  if (down && !hold_sent) {
     const uint32_t held = now - down_ms;
     if (held >= hold_min) {
       last_press_ms = held;
@@ -1564,30 +2244,38 @@ void App::pollMomentary(bool down, DebouncedInput& input,
 }
 
 void App::pollInputs() {
-  ++input_poll_count_;
   const uint32_t now = millis();
   const uint32_t db = store.settings.switch_debounce_ms;
   const bool sw = digitalRead(pins::kRotarySw) ==
                   (kRotarySwitchActiveLow ? LOW : HIGH);
-  pollMomentary(sw, rotary_switch_, sw_down_ms_, sw_hold_sent_, true);
+  pollMomentary(sw, last_sw_, sw_change_ms_, sw_down_ms_, sw_hold_sent_, true);
   const bool user = digitalRead(pins::kUserButton) == LOW;
-  pollMomentary(user, user_switch_, user_down_ms_,
+  pollMomentary(user, last_user_, user_change_ms_, user_down_ms_,
                 user_hold_sent_, false);
 
   const bool oraw =
       digitalRead(pins::kOpenButton) == (kTriggerActiveLow ? LOW : HIGH);
   const bool craw =
       digitalRead(pins::kCloseButton) == (kTriggerActiveLow ? LOW : HIGH);
-  if (open_input_.update(oraw, now, db) && open_input_.pressed) {
-    open_edges++;
-    last_open_edge_ms = now;
+  if (oraw != open_raw_ || craw != close_raw_) {
+    if (now - rocker_change_ms_ >= db) {
+      if (oraw && !open_rocker) {
+        open_edges++;
+        last_open_edge_ms = now;
+      }
+      if (craw && !close_rocker) {
+        close_edges++;
+        last_close_edge_ms = now;
+      }
+      open_rocker = oraw;
+      close_rocker = craw;
+      open_raw_ = oraw;
+      close_raw_ = craw;
+      rocker_change_ms_ = now;
+    }
+  } else {
+    rocker_change_ms_ = now;
   }
-  if (close_input_.update(craw, now, db) && close_input_.pressed) {
-    close_edges++;
-    last_close_edge_ms = now;
-  }
-  open_raw_ = open_input_.pressed;
-  close_raw_ = close_input_.pressed;
   if (now >= sim_open_until_) {
     open_rocker = open_raw_;
   } else {
@@ -1630,15 +2318,30 @@ void App::pushHist() {
   }
 }
 
+MotionTrace motionTrace;
+
 void App::update() {
   const uint32_t now = millis();
+  pollInputs();
+  if (door.idle() && fabsf(door.amps()) < kSeatedDecayAmps) {
+    store.syncDriftGeometry();
+    if (store.drift_unsaved >= 20 && now - drift_save_ms_ >= 60000) {
+      drift_save_ms_ = now;
+      drift_save_failed_ = !store.saveDrift();
+    }
+  }
   if (now - last_ctrl_ms_ >= kControlLoopMs) {
     last_ctrl_ms_ = now;
-    pollInputs();
     pollTriggers();
     updateCal();
     maybeBlank(now);
   }
+  motionTrace.update(now, door.encoderCounts(), door.amps(), door.duty(),
+      uint8_t(door.phase()), uint8_t(door.fault()), uint8_t(door.direction()),
+      (door.openMark() ? 1 : 0) | (door.closeMark() ? 2 : 0) |
+      (door.magnetOk() ? 4 : 0) | (door.positionTrusted() ? 8 : 0) |
+      ((door.limitBenchNo() || door.openMarkForced() || door.closeMarkForced()) ? 32 : 0),
+      door.running());
   if (now - last_hist_ms_ >= 200) {
     last_hist_ms_ = now;
     pushHist();
@@ -1646,6 +2349,11 @@ void App::update() {
 #if defined(AS5600_UART_BRIDGE)
   updateBridgeStream();
 #endif
+  if (!store.networking_active) {
+    sta_up_ = ap_up_ = false;
+    copy(net_label_, sizeof(net_label_), "NETWORK OFF");
+    return;
+  }
   sta_up_ = WiFi.status() == WL_CONNECTED;
   ap_up_ = WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA;
   if (sta_up_) {
@@ -1659,35 +2367,11 @@ void App::update() {
   } else {
     copy(net_label_, sizeof(net_label_), "net down");
   }
-  compose();
-}
-
-void App::printInputDiagnostics() const {
-  Serial.printf("[input] ms=%lu polls=%lu poll_age=%lu screen=%u cursor=%u "
-                "gpio13=%d gpio14=%d stable=%u/%u hold_sent=%u/%u "
-                "press=%lu hold=%lu debounce=%lu hold_min=%lu "
-                "phase=%u pwm=%u encoder_ok=%u",
-                static_cast<unsigned long>(millis()),
-                static_cast<unsigned long>(input_poll_count_),
-                static_cast<unsigned long>(millis() - last_ctrl_ms_),
-                static_cast<unsigned>(screen_), cursor_,
-                digitalRead(pins::kRotarySw), digitalRead(pins::kUserButton),
-                rotary_switch_.pressed, user_switch_.pressed,
-                sw_hold_sent_, user_hold_sent_,
-                static_cast<unsigned long>(press_count_),
-                static_cast<unsigned long>(hold_count_),
-                static_cast<unsigned long>(store.settings.switch_debounce_ms),
-                static_cast<unsigned long>(store.settings.ec11_hold_min_ms),
-                static_cast<unsigned>(door.phase()), door.duty(), door.busOk());
-#if defined(AS5600_UART_BRIDGE)
-  Serial.printf(" encoder_age=%lu", static_cast<unsigned long>(door.linkAgeMs()));
-#endif
-  Serial.println();
 }
 
 void App::listItem(uint8_t i, const char* label, const char* value, uint8_t pip,
                    bool sel) {
-  if (i >= 14) {
+  if (i >= kMenuCapacity) {
     return;
   }
   copy(view_.items[i].label, sizeof(view_.items[i].label), label);
@@ -1697,9 +2381,10 @@ void App::listItem(uint8_t i, const char* label, const char* value, uint8_t pip,
 }
 
 uint8_t App::compactMenu(uint8_t total) {
+  if (total > kMenuCapacity) total = kMenuCapacity;
   uint8_t vis = kMenuVisible;
-  if (vis > 14) {
-    vis = 14;
+  if (vis > kMenuCapacity) {
+    vis = kMenuCapacity;
   }
   if (total <= vis) {
     view_.nitems = total;
@@ -2079,28 +2764,119 @@ void App::compose() {
   view_.screen = screen_;
   view_.amps = fabsf(door.amps());
   view_.trip = door.binTrip();
-  view_.pos_known = door.positionTrusted() && store.cal.open_marker_ok &&
-                    store.cal.close_marker_ok && store.cal.close_edge_counts != 0;
+  view_.pos_known = door.positionTrusted();
   view_.counts = door.position();
   view_.open_mark = door.openMark();
   view_.close_mark = door.closeMark();
   view_.moving = door.running();
   view_.fault_knob = door.phase() == DoorPhase::Fault;
-  if (view_.pos_known) {
-    view_.pos_pct = travelPositionPercent(door.position(), store.cal.close_edge_counts);
+  if (view_.pos_known && store.cal.close_edge_counts > 0) {
+    int pct = static_cast<int>(
+        (100L * door.position()) / store.cal.close_edge_counts);
+    if (pct < 0) {
+      pct = 0;
+    }
+    if (pct > 100) {
+      pct = 100;
+    }
+    view_.pos_pct = pct;
   }
   view_.net_ap = !sta_up_ && ap_up_;
   copy(view_.hdr_net, sizeof(view_.hdr_net), net_label_);
 
-  if (screen_ == Screen::Status || screen_ == Screen::ModeMenu) {
+  if (screen_ == Screen::ReferenceConfirm) {
+    copy(view_.hdr_mode, sizeof(view_.hdr_mode), "REFERENCE POSITION");
+    view_.hero = View::Hero::Action;
+    copy(view_.hero_big, sizeof(view_.hero_big), "PATH CLEAR?");
+    copy(view_.hero_sub, sizeof(view_.hero_sub),
+         "Seek OPEN; active switch backs off and returns");
+    ftr2("PRESS start", "HOLD cancel");
+  } else if (screen_ == Screen::Status || screen_ == Screen::ModeMenu) {
     composeStatus();
   } else if (screen_ == Screen::Docs) {
     composeDocs();
-  } else if (screen_ >= Screen::DiagMenu && screen_ <= Screen::DiagCalStatus) {
+  } else if (screen_ >= Screen::DiagMenu && screen_ <= Screen::DiagReference) {
     composeDiag();
   } else if (screen_ >= Screen::CalMenu && screen_ <= Screen::CalReview) {
     composeCal();
   } else {
     composeSet();
   }
+}
+
+int32_t App::driftSuggestion() const {
+  if (!store.drift.baseline_ok || store.drift.baseline[0].n < 10 ||
+      store.drift.baseline[1].n < 10) return 0;
+  const int32_t floor = std::max<int32_t>(40, store.settings.marker_probe_tolerance_counts);
+  int32_t proposed = std::max(store.drift.baseline[0].suggestion(floor),
+                              store.drift.baseline[1].suggestion(floor));
+  for (const auto& window : store.drift.recent) {
+    const auto recent = window.summary();
+    if (recent.n >= 30) proposed = std::max(proposed, recent.suggestion(floor));
+  }
+  return proposed;
+}
+
+void App::beginDrift() {
+  drift_active_ = drift_ready_ = false; drift_runs_ = 0;
+  drift_candidate_[0] = DriftSummary{}; drift_candidate_[1] = DriftSummary{};
+  store.syncDriftGeometry();
+  if (door.limitBenchNo() || door.openMarkForced() || door.closeMarkForced() ||
+      door.bothMarks() || !door.idle() || !door.magnetOk() || !store.tablesArmed() ||
+      !store.cal.seated_ok || !store.cal.stroke_ok || !store.cal.open_release_ok ||
+      !store.cal.close_release_ok || !store.cal.direction_ok ||
+      !store.cal.current_zero_ok || !store.cal.jitter_ok ||
+      (!door.positionTrusted() && !door.departureReady()) ||
+      (door.fault() != FaultId::None && door.fault() != FaultId::PositionUnknown)) {
+    copy(calNote, sizeof(calNote), "need geometry, seated, table and healthy sensor"); return;
+  }
+  drift_prep_ = !door.openMark() && !door.closeMark();
+  drift_dir_ = door.openMark() ? Travel::Close : Travel::Open;
+  drift_seen_ = store.drift.completed;
+  drift_reject_seen_ = store.drift.rejected;
+  drift_active_ = drift_wait_ = true;
+  drift_pause_ = millis() - 10000u;
+  copy(calNote, sizeof(calNote), "normal motion; 10 s rests; PRESS stops");
+}
+
+void App::updateDrift() {
+  if (screen_ != Screen::CalDriftRun || !drift_active_) return;
+  if (door.recovering()) { copy(calNote, sizeof(calNote), door.lastHint()); return; }
+  last_activity_ = millis();
+  auto stop = [&](const char* why) {
+    door.cancel(); drift_active_ = drift_ready_ = false;
+    copy(calNote, sizeof(calNote), why);
+  };
+  if (door.fault() != FaultId::None && door.fault() != FaultId::PositionUnknown) {
+    char why[48]; copy(why, sizeof(why), door.lastHint()); stop(why); return;
+  }
+  if (store.drift.rejected != drift_reject_seen_) {
+    stop("move interrupted / obstruction; not saved"); return;
+  }
+  if (drift_wait_) {
+    if (!door.idle()) { stop("unexpected motion during rest"); return; }
+    if (millis() - drift_pause_ < 10000 || fabsf(door.amps()) >= kSeatedDecayAmps) return;
+    drift_seen_ = store.drift.completed;
+    if (drift_dir_ == Travel::Open) door.requestOpen(); else door.requestClose();
+    if (!door.running()) { stop("move blocked - check position and switches"); return; }
+    drift_wait_ = false;
+    return;
+  }
+  if (door.running()) return;
+  if (!door.idle() || !(drift_dir_ == Travel::Open ? door.openMark() : door.closeMark())) {
+    stop("endpoint move incomplete"); return;
+  }
+  if (drift_prep_) drift_prep_ = false;
+  else {
+    if (store.drift.completed != drift_seen_ + 1) { stop("no valid release-to-marker sample"); return; }
+    const int index = drift_dir_ == Travel::Open ? 0 : 1;
+    drift_candidate_[index].add(store.drift.recent[index].summary().last);
+    ++drift_runs_;
+  }
+  if (drift_runs_ == 20) {
+    drift_active_ = false; drift_ready_ = true;
+    copy(calNote, sizeof(calNote), "PRESS saves baseline; window unchanged"); return;
+  }
+  drift_dir_ = drift_dir_ == Travel::Open ? Travel::Close : Travel::Open;
+  drift_wait_ = true; drift_pause_ = millis();
 }

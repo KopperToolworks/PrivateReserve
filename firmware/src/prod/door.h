@@ -3,16 +3,17 @@
 #include "as5600.h"
 #include "store.h"
 #include "types.h"
-#include "shaft_jog.h"
-#include "count_jog.h"
-#include "saved_limit_drive.h"
-#include "spring_takeup.h"
+#include "run_limit_profile.h"
+#include "slow_motion.h"
 
 class Door {
  public:
   void begin(As5600Sensor* enc);
   void update();
 
+  bool recovering() const { return recovery_; }
+  bool relieving() const { return recovery_ && recovery_short_; }
+  const char* obstructionDetail() const { return obstruction_detail_; }
   bool idle() const { return phase_ == DoorPhase::Idle; }
   bool running() const {
     return phase_ != DoorPhase::Idle && phase_ != DoorPhase::Fault;
@@ -26,6 +27,7 @@ class Door {
   uint16_t currentAdc() const { return current_adc_; }
   float zeroVolts() const { return zero_v_; }
   int32_t position() const { return trusted_ ? counts_ - origin_ : counts_; }
+  int32_t encoderCounts() const { return counts_; }
   bool positionTrusted() const { return trusted_; }
   bool magnetOk() const;
   bool busOk() const;
@@ -65,52 +67,55 @@ class Door {
   int32_t unwrapDelta() const { return last_delta_; }
   const char* lastHint() const { return hint_; }
 
+  // Saved marker geometry is persistent; a freshly observed edge restores RAM position.
+  void inhibitBootReference() { boot_reference_pending_ = false; }
+  bool referenceReady() const;
+  bool startReference();
+  bool prepareBootPosition();
+  bool departureReady() const;
+  bool departurePending() const { return departure_pending_; }
+  bool startReferenceJog(Travel dir);
+  bool referencing() const { return reference_stage_ != 0; }
+  const char* referenceLabel() const;
   void requestOpen();
   void requestClose();
-  void requestRocker(Travel dir);
-  void requestControlledStop(bool fast);
-  bool rockerMotion() const { return rocker_motion_; }
-  Travel commandDirection() const {
-    return reverse_after_stop_ ? stop_next_ :
-        (phase_ == DoorPhase::DecayWait || phase_ == DoorPhase::PwmBlank ||
-         phase_ == DoorPhase::RelaySettle) ? pending_dir_ : dir_;
-  }
   void cancel();
   void acknowledgeFault();
+  bool operatorAttentionFault() const;
+  bool acknowledgeOperatorFault();
   void startJog(Travel dir);
   bool startJogCounts(Travel dir);
-  bool startShaftJog(int32_t detents);
-  int64_t shaftJogTarget() const {
-    return shaftJogActive() ? shaft_control_.target - (trusted_ ? origin_ : 0)
-                            : position();
-  }
-  void setEncoderDiagnostics(bool enabled) { encoder_diagnostics_ = enabled; }
-  bool shaftJogActive() const { return shaft_jog_ && countJogActive(); }
   bool startRunToLimit(Travel dir);
-  bool startRunToSavedLimit(bool open);
+  bool runLimitProfileReady() const;
+  bool runLimitProfileActive() const { return runToLimitActive() && run_limit_profile_; }
+  bool runLimitBraking() const { return runLimitProfileActive() && limit_profile_.braking(); }
+  bool runLimitReferenceMissed() const { return run_limit_reference_missed_; }
   uint32_t jogRemainingMs() const { return jog_remaining_ms_; }
   int32_t jogRemainingCounts() const { return jog_remaining_counts_; }
   bool jogByCounts() const { return jog_by_counts_; }
   void startCreep(Travel dir);
-  bool startSpringTakeup();
-  bool springTakeupComplete() const { return spring_pulse_.complete; }
   void holdCreep();
+  void startCalPulse(Travel dir, uint16_t duty, uint32_t ms);
+  bool calPulseActive() const { return cal_pulse_ms_ > 0; }
   void stopMotionKeepK1();
   void captureZero();
   void setOriginHere();
+  void setKnownPosition(int32_t coordinate);
   void setTrusted(bool v) { trusted_ = v; }
   void sampleJitter(int32_t& min_c, int32_t& max_c);
   void pollEncoder();
 
  private:
-  void beginControlledStop(bool fast, bool reverse, Travel next);
-  bool rocker_motion_ = false;
-  bool reverse_after_stop_ = false;
-  Travel stop_next_ = Travel::Open;
-  uint16_t stop_start_duty_ = 0;
-  uint32_t stop_duration_ms_ = 0;
-  SpringTakeupPulse spring_pulse_;
-  uint16_t calibrationDuty() const;
+  void updateReference(uint32_t now);
+  void rejectDrift(FaultId fault);
+  bool drift_motion_ = false, drift_release_wait_ = false, drift_released_ = false;
+  bool drift_arrived_ = false;
+  int32_t drift_error_ = 0, drift_start_ = 0;
+  uint32_t drift_start_ms_ = 0;
+  bool departure_clear_candidate_ = false;
+  int32_t departure_release_counts_ = 0;
+  uint32_t departure_release_ms_ = 0;
+
   void applyDuty(uint16_t d);
   void setRelay(Travel dir);
   void setPhase(DoorPhase p);
@@ -123,6 +128,19 @@ class Door {
   void checkHardCurrent(uint32_t now);
   void checkEnvelope(uint32_t now);
   void checkStall(uint32_t now);
+  bool normalClosing() const;
+  void handleObstruction(bool current, const char* reason = nullptr);
+  bool updateRecovery(uint32_t now);
+  bool recovery_ = false, recovery_short_ = false, recovery_powered_ = false;
+  uint8_t obstruction_count_ = 0;
+  Travel recovery_direction_ = Travel::Open;
+  FaultId recovery_event_ = FaultId::LearnedObstructionClose;
+  int64_t recovery_target_ = 0;
+  int32_t recovery_start_ = 0;
+  uint32_t recovery_ms_ = 0, seating_ms_ = 0;
+  char obstruction_detail_[112] = "";
+  int64_t seatedTarget() const;
+  bool atCalibratedSeat() const;
   void checkTravelCap();
   void advance(uint32_t now, uint32_t dt);
   bool sensorFreeJog() const;
@@ -139,8 +157,30 @@ class Door {
   bool inCreepOrSnug() const;
   const LoadTable* table() const;
 
+  bool boot_reference_pending_ = true;
+  bool boot_reference_clock_started_ = false;
+  uint32_t boot_reference_t_ = 0;
+  uint8_t reference_stage_ = 0; // 1: release; 2: seek; 3: reverse; 4: release clearance
+  bool reference_from_active_ = false;
+  bool departure_pending_ = false;
+  bool departure_run_limit_ = false;
+  uint16_t ramp_start_duty_ = 0;
+  bool normal_profile_ = false;
+  SlowMotion slow_motion_;
+  void checkSlowMotion(uint32_t now);
+  bool startDeparture(Travel dir, bool run_limit);
+  void requestMotion(Travel dir);
+  bool reference_jog_ = false;
+  int32_t reference_initial_ = 0;
+  int32_t reference_release_ = 0;
+  bool reference_open_ = false;
+  uint32_t reference_t_ = 0;
+  int32_t reference_start_ = 0;
+  int64_t reference_best_ = 0;
+  int64_t reference_bound_ = 0;
   As5600Sensor* enc_ = nullptr;
   DoorPhase phase_ = DoorPhase::Idle;
+  bool operator_stall_ = false;
   FaultId fault_ = FaultId::None;
   FaultId last_event_ = FaultId::None;
   Travel dir_ = Travel::Close;
@@ -176,13 +216,6 @@ class Door {
   uint32_t jog_remaining_ms_ = 0;
   int32_t jog_remaining_counts_ = 0;
   bool jog_by_counts_ = false;
-  bool shaft_jog_ = false;
-  bool encoder_diagnostics_ = false;
-  ShaftJog shaft_control_;
-  CountJog count_control_;
-  uint16_t jogDuty() const;
-  uint16_t runLimitDuty(uint32_t now);
-  SavedLimitDeceleration saved_deceleration_;
   bool skip_enc_ = false;
   uint32_t last_ms_ = 0;
   bool oc_hold_ = false;
@@ -193,8 +226,14 @@ class Door {
   bool next_is_cal_ = false;
   bool next_is_jog_ = false;
   bool next_is_run_limit_ = false;
-  bool run_saved_ = false;
-  int saved_run_sign_ = 1;
+  bool run_limit_profile_ = false;
+  bool run_limit_reference_missed_ = false;
+  bool encoder_stable_window_ = false;
+  uint32_t encoder_stable_since_ = 0;
+  RunLimitProfile limit_profile_;
+  int64_t run_limit_best_remaining_ = 0;
+  uint16_t cal_duty_ = 0;
+  uint32_t cal_pulse_ms_ = 0;
   char hint_[40] = "";
 };
 

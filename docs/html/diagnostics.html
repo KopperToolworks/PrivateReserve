@@ -10,7 +10,7 @@
   <article class="page">
     <p class="lede">Private Reserve · DIN controller · first draft</p>
     <h1>Diagnostics</h1>
-    <p>One screen per input or output. Focused content is large. Every detail page names the GPIO and Board A terminal and shows the live level. Supporting values stay small. Header prefix is <code>DIAG ·</code>.</p>
+    <p>One screen per input or output. Focused content is large. Every detail page names the GPIO and Board A terminal and shows the live level. Supporting values stay small. The header is <code>DIAG -</code> plus the page name. These figures are the production panel with no door wiring attached. The words are the live firmware. Amp, ADC, and switch numbers are the open pins.</p>
 
     <nav class="sec" aria-label="Software pages">
       <a href="index.html">Overview</a>
@@ -35,22 +35,23 @@
       them. HOLD cancels: PWM off, current decay, K1 unchanged. A short PRESS
       while moving also drops PWM (sampled in the main loop, not an interrupt).
       <strong>Jog by time</strong> queues milliseconds per EC11 detent. While
-      that move is running it does not read the shaft encoder, so a NACK on I²C
-      cannot stretch the queue. Leftover queue time expires on its own.
+      that move is running it does not read the shaft encoder, so a quiet UART
+      bridge cannot stretch the queue. Leftover queue time expires on its own.
       <strong>Jog by position</strong> queues relative shaft counts. It does not
-      need a known origin. It runs only while the AS5600 ACKs and the magnet is
+      need a known origin. It runs only while UART frames are fresh and the magnet is
       in range; a lost encoder stops PWM. Opening that page polls the encoder.
-      <strong>Run to limit</strong> starts a jog-duty open or close and stops
-      on the destination marker or PRESS. The shaft encoder is not read while
-      that run is moving. Markers do stop this page. The learned envelope does not.
+      <strong>Run to limit</strong> uses the motion profile when encoder and
+      calibrated position are ready, or constant jog duty otherwise. The
+      destination marker or PRESS stops PWM immediately. The learned envelope
+      does not apply.
     </div>
 
     <section class="shot">
       <h2>1. Menu</h2>
-      <p>Fourteen items. TURN windows the list. Pips flag anything already unhealthy. PRESS opens. HOLD exits to Main. Figure 1 is an older 12-item shot; live firmware splits jog into time and position and adds run to limit. Items after the first window have their own figures below.</p>
+      <p>TURN windows the list. Pips flag anything already unhealthy. PRESS opens. HOLD exits to Main. Figure 1 is an older shot. The live list inserts UART bridge commands after the shaft encoder, and it ends with Boot position test. Detail-page headers still count <code>/ 15</code>.</p>
       <figure class="lcd">
         <img src="shots/diag-01.png" width="320" alt="DIAG menu, first window, bottle key selected">
-        <figcaption>Figure 1. DIAG · menu. First window, bottle key selected. Live list also has Jog by time and Jog by position.</figcaption>
+        <figcaption>Figure 1. DIAG menu, first window. Bottle door key is selected. TURN reaches UART bridge, jog, and Boot position test.</figcaption>
       </figure>
       <table>
         <thead>
@@ -58,16 +59,17 @@
         </thead>
         <tbody>
           <tr><td><code>DIAG · menu</code></td><td>Header left.</td></tr>
-          <tr><td><code>1–6 of 14 ▾</code> (live) or the older <code>1–8 of 12</code> shot</td><td>Header right. Window into the 14-item list. The triangle means more items below.</td></tr>
-          <tr><td>Green pip + highlight + <code>Bottle door key — 49E</code> + <code>PRESENT</code></td><td>Selected. Hall sensor. Value is live cooked state.</td></tr>
-          <tr><td>Green pip + <code>Motor rotary encoder — AS5600</code> + <code>OK</code></td><td>I²C ACK and shaft magnet in range. Amber pip + <code>no mag</code> means the bus is live but STATUS is lost, too weak, or too strong. Red pip + <code>no i2c</code> means the chip did not ACK at 0x36.</td></tr>
+          <tr><td><code>1–6 of 16 ▾</code></td><td>Header right on the production image. The figure may show an older count.</td></tr>
+          <tr><td>Green pip + highlight + <code>Bottle door key - 49E</code> + <code>present</code></td><td>Selected. Hall sensor. Value is the live cooked state.</td></tr>
+          <tr><td>Green pip + <code>Motor rotary encoder - AS5600</code> + <code>ok</code></td><td>UART link fresh and shaft magnet in range. Amber <code>no mag</code> means frames are arriving and STATUS is lost, too weak, or too strong. Red <code>stale</code> means no recent bridge frames.</td></tr>
+          <tr><td><code>UART bridge commands</code> + <code>idle</code></td><td>Manual bridge commands. <code>wait</code> while a command is in flight. <code>ok</code> when a reply is ready.</td></tr>
           <tr><td>Green pip + <code>Limit switches</code> + <code>CLEAR</code></td><td>Neither marker is made.</td></tr>
           <tr><td>Green pip + <code>Override rockers</code> + <code>CLOSE HELD</code></td><td>Close throw is made right now. Centre does nothing. PRESS on that page pulses a throw through the same path as the hardware.</td></tr>
           <tr><td>Green pip + <code>Motor current load — ACS712</code> + <code>0.00 A</code></td><td>Live amps at rest.</td></tr>
           <tr><td>Grey pip + <code>Motor PWM and direction</code> + <code>IDLE</code></td><td>Duty zero. Grey pip is idle, not a fault.</td></tr>
           <tr><td>Amber pip + <code>Jog by time</code> + <code>no encoder</code></td><td>Amber because this page can command the motor. Timed detents. Shaft encoder is not read.</td></tr>
-          <tr><td>Amber pip + <code>Jog by position</code> + <code>needs enc</code> or red <code>locked</code></td><td>Count detents. Green magnet required. Locked if I²C or magnet is unhealthy.</td></tr>
-          <tr><td>Amber pip + <code>Run to limit</code> + <code>no encoder</code></td><td>Amber because this page can command the motor. Full travel at jog duty until the destination marker or PRESS.</td></tr>
+          <tr><td>Amber pip + <code>Jog by position</code> + <code>needs enc</code> or red <code>locked</code></td><td>Count detents. A readable magnet is required. Locked when the UART link is stale or the magnet is lost, too weak, or too strong.</td></tr>
+          <tr><td>Amber pip + <code>Run to limit</code> + <code>profile ready</code> / <code>jog fallback</code></td><td>Amber because this page can command the motor. Profiled travel when encoder and position are ready; otherwise jog duty. Marker or PRESS stops PWM.</td></tr>
           <tr><td>Amber pip + <code>Obstruction test</code> + <code>MOVES MOTOR</code></td><td>Same warning. Plastic-bottle test. Does not write the learned table.</td></tr>
           <tr><td><code>TURN scroll</code> · <code>PRESS open</code> · <code>HOLD exit</code></td><td>Window the list, enter the highlighted item, or return to Main.</td></tr>
         </tbody>
@@ -78,26 +80,33 @@
           <tr><th>#</th><th>Menu item</th><th>Value column</th><th>Opens</th></tr>
         </thead>
         <tbody>
-          <tr><td>7</td><td>Jog by time</td><td>no encoder</td><td>Milliseconds per detent. Encoder unused.</td></tr>
-          <tr><td>8</td><td>Jog by position</td><td>needs enc / locked</td><td>Counts per detent. Requires a healthy AS5600.</td></tr>
-          <tr><td>9</td><td>Run to limit</td><td>no encoder</td><td>Open or close until the destination marker. Encoder unused.</td></tr>
-          <tr><td>10</td><td>Obstruction test</td><td>moves motor</td><td>Plastic-bottle envelope test.</td></tr>
-          <tr><td>11</td><td>Obstruction table</td><td>armed / stale</td><td>Close-direction graph first. TURN swaps to open.</td></tr>
-          <tr><td>12</td><td>EC11 knob and button</td><td>ok</td><td>Quadrature, detent scale, display timeout remaining.</td></tr>
-          <tr><td>13</td><td>Network and OTA</td><td>STA or AP</td><td>Address, mDNS, antenna note.</td></tr>
+          <tr><td>1</td><td>Bottle door key - 49E</td><td>present / absent</td><td>Log only. PRESS does not move the door.</td></tr>
+          <tr><td>2</td><td>Motor rotary encoder - AS5600</td><td>ok / no mag / stale</td><td>Link age, raw angle, AGC, last re-sync.</td></tr>
+          <tr><td>3</td><td>UART bridge commands</td><td>idle / wait / ok</td><td>Talk to the XIAO bridge. Does not move the door by itself.</td></tr>
+          <tr><td>4</td><td>Limit switches</td><td>CLEAR / ACTIVE</td><td>Both near-end markers. PRESS can simulate one.</td></tr>
+          <tr><td>5</td><td>Override rockers</td><td>held throw</td><td>Open and close stations. PRESS pulses a throw.</td></tr>
+          <tr><td>6</td><td>Motor current load - ACS712</td><td>amps</td><td>Live current. Does not command the motor.</td></tr>
+          <tr><td>7</td><td>Motor PWM and direction</td><td>IDLE / duty</td><td>Duty, K1, and the blank timers. Does not command the motor.</td></tr>
+          <tr><td>8</td><td>Jog by time</td><td>no encoder</td><td>Milliseconds per detent. Encoder unused while the queue runs.</td></tr>
+          <tr><td>9</td><td>Jog by position</td><td>needs enc / locked</td><td>Counts per detent. Requires a healthy AS5600 link.</td></tr>
+          <tr><td>10</td><td>Run to limit</td><td>profile ready / jog fallback</td><td>Open or close until the destination marker. Profiled approach when position is ready; otherwise jog duty.</td></tr>
+          <tr><td>11</td><td>Obstruction test</td><td>moves motor</td><td>Plastic-bottle envelope test.</td></tr>
+          <tr><td>12</td><td>Obstruction table</td><td>armed / stale</td><td>Close-direction graph first. TURN swaps to open.</td></tr>
+          <tr><td>13</td><td>EC11 knob and button</td><td>ok</td><td>Quadrature, detent scale, and the hold window.</td></tr>
           <tr><td>14</td><td>Stored calibration</td><td>ok / setup</td><td>Which steps are valid and why a stale one failed.</td></tr>
+          <tr><td>15</td><td>Boot position test</td><td>moves motor</td><td>Departure reference check. The door moves.</td></tr>
         </tbody>
       </table>
     </section>
 
-    <p>Every detail page keeps a pin strip: GPIO, terminal, function, live level or raw value. HOLD back returns to this menu. Bottle key, limit markers, and override rockers can inject a cooked signal from PRESS. The pin strip stays the real GPIO.</p>
+    <p>HOLD back returns to this menu. On the bottle-key page, PRESS logs a simulated edge and does not move the door. Limit markers and override rockers can still inject a cooked signal from PRESS.</p>
 
     <section class="shot">
       <h2>2. Bottle door key — 49E</h2>
-      <p>Present and absent are two calibrated levels with separate enter and exit thresholds. Polarity is stated in words because it is configurable. PRESS can pulse the cooked state without moving the bottle.</p>
+      <p>The subtitle is <code>logged only - no motion</code>. Edges are kept in a short log so you can leave the panel, move the magnet, and read the result afterward. Each row is age, PRESENT or ABSENT, the ADC, and <code>would OPEN</code> or <code>would CLOSE</code> from the saved polarity. An empty log reads <code>events / none yet</code>. Present means the reading is far enough from the calibrated rest level, in either direction. PRESS pulse adds a <code>SIM</code> row and does not command the door. TURN reaches recapture: PRESS with the bottle out stores rest, then PRESS with the bottle in stores the live ADC. Leaving this screen re-arms the real trigger from the current level, so a magnet that is already present does not move the door until the next change.</p>
       <figure class="lcd">
         <img src="shots/diag-02.png" width="320" alt="DIAG bottle key: PRESENT, ADC sparkline, GPIO01 T23">
-        <figcaption>Figure 2. DIAG · bottle key. Present, last edge 3 min 11 s ago.</figcaption>
+        <figcaption>Figure 2. DIAG bottle key on an unwired panel. The log is empty until an edge or a PRESS pulse.</figcaption>
       </figure>
       <table>
         <thead>
@@ -106,29 +115,26 @@
         <tbody>
           <tr><td><code>DIAG · bottle key</code></td><td>Header left.</td></tr>
           <tr><td><code>1 / 15</code></td><td>Header right. First of fifteen detail screens. The menu is not numbered here.</td></tr>
-          <tr><td><code>PRESENT</code> (green)</td><td>Hero. Cooked state after hysteresis. Amber plus <code>SIM</code> when PRESS has forced the state.</td></tr>
-          <tr><td><code>pulse · adc 2971 · last edge …</code></td><td>Selected action (pulse or recapture), live ADC, and age of the last cooked edge. Sparkline is the real ADC, newest at the right.</td></tr>
-          <tr><td>Sparkline + <code>adc · 8 s</code></td><td>Raw ADC, newest at the right (dot). About 8 seconds once the strip is full. The trace scrolls left. The step up is the bottle going in.</td></tr>
-          <tr><td><code>absent level (calibrated)</code> · <code>1 605</code></td><td>Stage 9 absent capture.</td></tr>
-          <tr><td><code>present level (calibrated)</code> · <code>2 980</code></td><td>Stage 9 present capture.</td></tr>
-          <tr><td><code>enter / exit threshold</code> · <code>2 400 / 2 100</code></td><td>Hysteresis pair derived from those levels.</td></tr>
-          <tr><td><code>trigger polarity</code> · <code>absent → OPEN</code></td><td>Automatic Main command when the key leaves the recess.</td></tr>
-          <tr><td>Pin strip: <code>GPIO01</code> · <code>T23</code> · <code>ADC1_CH0</code> · <code>49E OUT</code></td><td>MCU pin, Board A terminal, ADC channel, sensor output name. Always the real pin, even during a pulse.</td></tr>
-          <tr><td><code>2 971 / 4095 · 2.39 V</code></td><td>Live raw and volts at the pin.</td></tr>
-          <tr><td><code>TURN action</code></td><td>Pulse the key, or recapture levels. Pulse is the default. The highlight stops at each end. Extra clicks do not wrap.</td></tr>
-          <tr><td><code>PRESS pulse</code></td><td>Toggle cooked present/absent. Fires the same open/close edge as the hall sensor. Does not fake the ADC.</td></tr>
-          <tr><td><code>PRESS recapture</code></td><td>After TURN: capture absent, then PRESS again with the bottle in. Same two-step as Calibration stage 9.</td></tr>
-          <tr><td><code>HOLD back</code></td><td>Return to the diagnostic menu. Clears a simulated key state.</td></tr>
+          <tr><td><code>PRESENT</code> or <code>ABSENT</code></td><td>Hero. Cooked state. <code>UNCAL</code> until both levels are saved.</td></tr>
+          <tr><td><code>logged only - no motion</code></td><td>Subtitle. Edges on this page do not open or close the door.</td></tr>
+          <tr><td><code>3.2s PRESENT 2510</code> · <code>would CLOSE</code></td><td>Newest log row under the default polarity: present would close. Older rows sit below. Four fit.</td></tr>
+          <tr><td><code>events</code> · <code>none yet</code></td><td>No edge since this page was opened.</td></tr>
+          <tr><td><code>absent / present</code></td><td>Saved rest and magnet levels.</td></tr>
+          <tr><td>Sparkline</td><td>Recent ADC. The pin bar is not on this screen.</td></tr>
+          <tr><td><code>TURN action</code></td><td>Pulse, or recapture. Pulse is the default.</td></tr>
+          <tr><td><code>PRESS pulse</code></td><td>Log a SIM present/absent edge. Does not move the door and does not change the ADC.</td></tr>
+          <tr><td><code>PRESS recapture</code></td><td>After TURN. First press stores rest. Second press stores the live ADC with the magnet in place.</td></tr>
+          <tr><td><code>HOLD back</code></td><td>Return to the menu. The real trigger is armed from the level it sees now.</td></tr>
         </tbody>
       </table>
     </section>
 
     <section class="shot">
       <h2>3. Motor rotary encoder — AS5600</h2>
-      <p>The only source of door position. It also carries the jitter band and the drift from the last marker re-sync. I²C health and magnet STATUS are separate: <code>ACK</code> with <code>no mag</code> on the menu means the chip answered and the magnet is unreadable. This board powers the AS5600 at <strong>3.3&nbsp;V</strong>. AGC then spans <strong>0–128</strong>. Aim for about <strong>64</strong>. <code>128</code> is maximum gain (magnet too weak), not a healthy mid-range. Mid ~128 is the datasheet figure for <strong>5&nbsp;V</strong> (0–255).</p>
+      <p>The only source of door position. Production firmware reads it through the XIAO UART bridge on GPIO44 RX, not by I²C from the T-Display. The page shows link age and magnet STATUS. <code>ok</code> with a fresh link and a readable magnet is healthy. <code>no mag</code> means frames are arriving and the magnet is unreadable. <code>stale</code> means the bridge has gone quiet. The AS5600 is powered at <strong>3.3&nbsp;V</strong>. AGC spans <strong>0–128</strong>. Aim for about <strong>64</strong>. <code>128</code> is maximum gain (magnet too weak). The last re-sync row is the correction applied the last time each marker was accepted. A mid-stroke reversal corrects position without latching <code>RE-SYNC DRIFT</code>; a straight run outside the limit does latch it.</p>
       <figure class="lcd">
         <img src="shots/diag-03.png" width="320" alt="DIAG shaft encoder: 12690 counts, 148.3 degrees, 1.7 rev/s CCW">
-        <figcaption>Figure 3. DIAG · shaft encoder. 62% of span, magnet OK.</figcaption>
+        <figcaption>Figure 3. DIAG shaft encoder. No XIAO is attached, so the link is stale and the magnet is unread.</figcaption>
       </figure>
       <table>
         <thead>
@@ -138,29 +144,38 @@
           <tr><td><code>DIAG · shaft encoder</code></td><td>Header left.</td></tr>
           <tr><td><code>2 / 15</code></td><td>Header right.</td></tr>
           <tr><td><code>12 690 cnt</code></td><td>Hero. Accumulated counts from the open origin.</td></tr>
-          <tr><td><code>62% of span · 3.10 rev from origin</code></td><td>Share of measured span, and shaft revolutions since origin.</td></tr>
+          <tr><td><code>62% of span - raw 1687</code></td><td>Subtitle. Share of the measured span, and the live 12-bit angle. The figure’s “rev from origin” line is an older subtitle.</td></tr>
           <tr><td>Angle dial</td><td>Single-turn AS5600 angle inside the current revolution. Not the multi-turn door position.</td></tr>
           <tr><td><code>148.3°</code></td><td>That single-turn angle in degrees.</td></tr>
           <tr><td><code>1.7 rev/s CCW</code></td><td>Live shaft speed and direction.</td></tr>
-          <tr><td><code>I2C 0x36</code> · <code>ACK</code> or <code>NACK</code></td><td>Live bus. ACK means the last STATUS/angle read succeeded. Magnet can still be unreadable.</td></tr>
-          <tr><td><code>raw angle · magnet</code> · <code>1 687 · detected</code></td><td>12-bit raw angle (0–4095) and STATUS: detected, lost, too weak, too strong, or unread if the bus failed.</td></tr>
-          <tr><td><code>AGC (mid ~64 at 3.3 V)</code> · <code>64</code></td><td>Automatic gain. Meaningful only on ACK. Target about 64. 128 is max gain (too weak). Near 0 is too strong. Bring the magnet closer until <code>weak</code> clears and AGC falls toward 64.</td></tr>
-          <tr><td><code>jitter band at rest</code> · <code>± 3 cnt</code></td><td>Stage 1b capture. Growing band is an early warning for a weak magnet.</td></tr>
-          <tr><td><code>drift last re-sync (open / close)</code> · <code>−12 / +7 cnt</code></td><td>Correction applied the last time each marker was seen. Growing drift means lost turns or a slipping magnet.</td></tr>
-          <tr><td>Pin strip: <code>GPIO43/44</code> · <code>T10/T9</code> · <code>I²C 0x36</code> · <code>12-bit</code></td><td>SCL/SDA, terminals, bus address, resolution.</td></tr>
-          <tr><td><code>4096 cnt/rev · 100 kHz</code></td><td>Counts per mechanical revolution and I²C clock.</td></tr>
-          <tr><td><code>PRESS zero drift log</code></td><td>Clear the displayed per-marker drift totals. Does not change origin.</td></tr>
+          <tr><td><code>UART link</code> · <code>OK - N ms</code> or <code>STALE</code></td><td>Age of the last bridge frame. <code>STALE - no frames</code> means none have arrived. A fresh link can still have a bad magnet.</td></tr>
+          <tr><td><code>raw angle - magnet</code> · <code>1687 - detected</code></td><td>12-bit raw angle (0–4095) and STATUS: detected, lost, too weak, too strong, or unread when the link is stale.</td></tr>
+          <tr><td><code>AGC (mid ~64 at 3.3 V)</code> · <code>64</code></td><td>Automatic gain from the bridge frame. Target about 64. 128 is max gain (too weak). Near 0 is too strong.</td></tr>
+          <tr><td><code>field magnitude</code></td><td>Magnitude word from the same frame.</td></tr>
+          <tr><td><code>jitter band at rest</code> · <code>+/- 3 cnt</code></td><td>Stage 1b capture. Growing band is an early warning for a weak magnet.</td></tr>
+          <tr><td><code>drift last re-sync (open / close)</code> · <code>-12 / +7 cnt</code></td><td>Correction applied the last time each marker was seen. Growing drift means lost turns or a slipping magnet.</td></tr>
+          <tr><td>Pin strip: <code>GPIO43/44 - T10/T9 - UART bridge - 12-bit</code></td><td>T10 is T-Display TX. T9 is T-Display RX. The second line is <code>38400 baud - remote I2C</code>: the XIAO owns the AS5600 bus.</td></tr>
+          <tr><td><code>PRESS zero log</code></td><td>Clear the displayed drift log. Does not change origin.</td></tr>
           <tr><td><code>HOLD back</code></td><td>Return to the menu.</td></tr>
         </tbody>
       </table>
     </section>
 
     <section class="shot">
-      <h2>4. Limit switches</h2>
-      <p>HIGH is the marker state. A cut wire is indistinguishable from a made switch, so the screen says so. Both markers active is a fault, shown here rather than as a silent refusal to start. PRESS can force a marker without blocking the optical path.</p>
+      <h2>3.1 UART bridge commands</h2>
+      <p>Menu item 3. It talks to the XIAO and does not move the door. Five commands: <code>PING</code>, <code>SNAP</code>, <code>LIVE</code>, <code>JITTER 500 ms</code>, and <code>SCAN</code>. PRESS sends the highlighted command. PRESS again stops a stream. The status row reads <code>idle</code>, <code>pending</code>, <code>timeout</code>, <code>bridge busy</code>, <code>I2C fail</code> (the XIAO could not read the AS5600), or a reply id. The pin strip is <code>GPIO43 TX -&gt; XIAO D7 RX</code> and <code>38400 8N1 - read-only AS5600</code>.</p>
       <figure class="lcd">
-        <img src="shots/diag-04.png" width="320" alt="DIAG limit markers: both CLEAR LOW, position 12690 cnt">
-        <figcaption>Figure 4. DIAG · limit markers. Both clear, mid travel.</figcaption>
+        <img src="shots/diag-04-uart.png" width="320" alt="DIAG UART bridge: PING selected, bridge status idle, header 3 of 15">
+        <figcaption>Figure 3.1. DIAG UART bridge. Header still counts this page as 3 / 15. No bridge is attached, so status stays idle until PRESS.</figcaption>
+      </figure>
+    </section>
+
+    <section class="shot">
+      <h2>4. Limit switches</h2>
+      <p>Product switches are normally closed to ground. The pin strip reads <code>NC to GND - INPUT_PULLUP - HIGH=marker</code>, so HIGH is a made marker or a cut wire. Tiles show <code>ACTIVE</code> or <code>CLEAR</code>. PRESS on a tile forces that marker and labels the tile <code>SIM</code>. PRESS again clears the force. TURN to <code>polarity (TURN here)</code> and PRESS twice switches the page to <code>BENCH NO until reboot</code>. That mode is not saved. One more PRESS restores <code>NC product</code>. Both markers active fails the <code>both active check</code>.</p>
+      <figure class="lcd">
+        <img src="shots/diag-04.png" width="320" alt="DIAG limit markers on an unwired panel">
+        <figcaption>Figure 4. DIAG limit markers. Unwired pins can read ACTIVE. The polarity row still says NC product until PRESS twice.</figcaption>
       </figure>
       <table>
         <thead>
@@ -168,21 +183,17 @@
         </thead>
         <tbody>
           <tr><td><code>DIAG · limit markers</code></td><td>Header left.</td></tr>
-          <tr><td><code>3 / 15</code></td><td>Header right.</td></tr>
-          <tr><td><code>Open marker · GPIO17 · T7</code></td><td>Left tile title. Pin and Board A terminal.</td></tr>
-          <tr><td>Grey pip + <code>CLEAR LOW</code></td><td>Open switch not made. Electrical level is LOW.</td></tr>
-          <tr><td><code>band 0 – 410 cnt · debounce 3</code></td><td>Count window where an open-marker actuation is accepted, and debounce samples.</td></tr>
-          <tr><td><code>Close marker · GPIO03 · T21</code></td><td>Right tile title.</td></tr>
-          <tr><td>Grey pip + <code>CLEAR LOW</code></td><td>Close switch not made.</td></tr>
-          <tr><td><code>band 19 770 – 20 180 · deb 3</code></td><td>Close-marker acceptance window and debounce.</td></tr>
-          <tr><td><code>polarity</code> · <code>HIGH = marker or cut wire</code></td><td>NC to GND with pull-up. HIGH means the loop is open: at the end, or the wire is cut.</td></tr>
-          <tr><td><code>both active check</code> · <code>pass</code></td><td>Both markers made at once is a fault. Pass means that is not happening.</td></tr>
-          <tr><td><code>position now</code> · <code>12 690 cnt · mid travel</code></td><td>Live counts and a cooked region name.</td></tr>
-          <tr><td><code>overtravel cap past marker</code> · <code>220 cnt</code></td><td>Hard cap after a marker. A seek that passes this is a fault.</td></tr>
-          <tr><td>Pin strip: <code>NC → GND</code> · <code>INPUT_PULLUP</code> · <code>kLimitActiveLow = false</code></td><td>Wiring and the firmware polarity constant.</td></tr>
-          <tr><td><code>17: LOW · 03: LOW</code></td><td>Live GPIO17 and GPIO3 levels. Stays the real pin during a force.</td></tr>
-          <tr><td><code>TURN select</code> · <code>PRESS force</code></td><td>Highlight open or close. The highlight stops at each end. Extra clicks do not wrap. PRESS latches that marker as if the switch were made. Amber pip and <code>SIM</code> on the tile. PRESS again clears that force. A forced destination marker will stop a move already in progress.</td></tr>
-          <tr><td><code>HOLD back</code></td><td>Return to the menu. Clears a forced marker.</td></tr>
+          <tr><td><code>4 / 15</code></td><td>Header right on the production image. The UART page sits before this one, and the counter still ends at 15.</td></tr>
+          <tr><td><code>Close marker - GPIO03 - T21</code> · <code>ACTIVE</code> or <code>CLEAR</code></td><td>Close tile. <code>SIM</code> while a force is latched. The line under the tile is the live pin level.</td></tr>
+          <tr><td><code>Open marker - GPIO17 - T7</code> · <code>ACTIVE</code> or <code>CLEAR</code></td><td>Open tile. Same force behavior.</td></tr>
+          <tr><td><code>polarity (TURN here)</code> · <code>NC product</code></td><td>Factory. TURN to this row. PRESS twice sets <code>BENCH NO until reboot</code>. That choice is not written to NVS. PRESS once on the bench row restores NC.</td></tr>
+          <tr><td><code>both active check</code> · <code>pass</code> or <code>FAIL</code></td><td>Both markers made at once fails.</td></tr>
+          <tr><td><code>position now</code></td><td>Live accumulated counts.</td></tr>
+          <tr><td><code>overtravel cap</code> · <code>220 cnt</code></td><td>Shown while a marker tile is highlighted. The polarity row replaces it with the PRESS hint.</td></tr>
+          <tr><td>Pin strip: <code>NC to GND - INPUT_PULLUP - HIGH=marker</code></td><td>Product wiring. Bench NO changes this line to <code>NO to GND - PULLUP - LOW=marker</code>.</td></tr>
+          <tr><td><code>17: HIGH - 03: HIGH</code></td><td>Live GPIO17 and GPIO3. A force does not change these levels.</td></tr>
+          <tr><td><code>TURN select</code> · <code>PRESS force</code> or <code>PRESS confirm NO</code></td><td>On a tile, PRESS toggles the simulated marker. On the polarity row, PRESS confirms bench NO or restores NC.</td></tr>
+          <tr><td><code>HOLD back</code></td><td>Return to the menu. Leaving the page clears a forced marker. Bench NO stays until reboot or until you restore NC.</td></tr>
         </tbody>
       </table>
     </section>
@@ -192,7 +203,7 @@
       <p>Two paralleled stations act as one logical switch. Each throw is shown separately. A stuck throw is invisible if you only display the combined result. Both throws at once is a defined tie-break, not a fault. PRESS pulses the selected throw through the same path as the hardware.</p>
       <figure class="lcd">
         <img src="shots/diag-05.png" width="320" alt="DIAG override rockers: open OFF, close MADE">
-        <figcaption>Figure 5. DIAG · override rockers. Close throw held.</figcaption>
+        <figcaption>Figure 5. DIAG override rockers. Both throws read OFF when the stations are unwired.</figcaption>
       </figure>
       <table>
         <thead>
@@ -200,21 +211,16 @@
         </thead>
         <tbody>
           <tr><td><code>DIAG · override rockers</code></td><td>Header left.</td></tr>
-          <tr><td><code>4 / 15</code></td><td>Header right.</td></tr>
-          <tr><td><code>Open throw · GPIO10 · T20</code></td><td>Left tile. Open side of both paralleled stations.</td></tr>
-          <tr><td>Grey pip + <code>OFF HIGH</code></td><td>Open throw not made. Pulled up.</td></tr>
-          <tr><td><code>edges 14 · last 00:02:41</code></td><td>Accepted edges since boot, and age of the last open edge.</td></tr>
-          <tr><td><code>Close throw · GPIO18 · T8</code></td><td>Right tile.</td></tr>
-          <tr><td>Green pip + <code>MADE LOW</code></td><td>Close throw is held to ground right now.</td></tr>
-          <tr><td><code>edges 11 · last 00:00:03</code></td><td>Close-edge count and the edge three seconds ago.</td></tr>
-          <tr><td><code>command model</code> · <code>edge trigger · centre does nothing</code></td><td>Rocker centre is idle. Hold-to-run is not the model.</td></tr>
+          <tr><td><code>5 / 15</code></td><td>Header right. The UART page shifts this number. The counter still ends at 15.</td></tr>
+          <tr><td><code>Open throw - GPIO10 - T20</code> · <code>MADE</code> or <code>OFF</code></td><td>Open tile. The line under it is <code>edges N</code>, or <code>SIM - edges N</code> during a pulse. The figure’s <code>OFF HIGH</code> is an older value.</td></tr>
+          <tr><td><code>Close throw - GPIO18 - T8</code> · <code>MADE</code> or <code>OFF</code></td><td>Close tile. Same edge count.</td></tr>
+          <tr><td><code>command model</code> · <code>edge trigger - centre does nothing</code></td><td>Rocker centre is idle. Hold-to-run is not the model.</td></tr>
           <tr><td><code>both throws made</code> · <code>tie-break: OPEN wins</code></td><td>If both throws hit in the same cycle, firmware commands open.</td></tr>
-          <tr><td><code>debounce</code> · <code>25 ms</code></td><td>Switch debounce. Same family as Settings → Triggers.</td></tr>
-          <tr><td><code>last accepted command</code> · <code>CLOSE · ignored, already closed</code></td><td>Last edge that passed debounce, and why it did not start a move.</td></tr>
-          <tr><td>Pin strip: <code>active-low → GND</code> · <code>INPUT_PULLUP</code> · <code>2 stations</code></td><td>Wiring. Two stations in parallel hide a stuck mate unless this page splits the throws.</td></tr>
-          <tr><td><code>10: HIGH · 18: LOW</code></td><td>Live GPIO10 and GPIO18. Stays the real pin during a pulse.</td></tr>
-          <tr><td><code>TURN select</code> · <code>PRESS pulse</code></td><td>Highlight open or close. The highlight stops at each end. Extra clicks do not wrap. PRESS injects a short made-edge on that throw, the same command as the physical rocker. It can start a move. Amber pip and <code>SIM</code> while the pulse is live.</td></tr>
-          <tr><td><code>HOLD back</code></td><td>Return to the menu. Drops a pulse that has not expired.</td></tr>
+          <tr><td><code>debounce</code> · <code>25 ms</code></td><td>Switch debounce. Same value as Settings → Triggers.</td></tr>
+          <tr><td><code>last ignored</code></td><td>Why the last edge did not start a move, or <code>-</code>.</td></tr>
+          <tr><td>Pin strip: <code>active-low -&gt; GND - INPUT_PULLUP - 2 stations</code></td><td>Second line is <code>10:</code> and <code>18:</code> with the live levels.</td></tr>
+          <tr><td><code>TURN select</code> · <code>PRESS pulse</code></td><td>PRESS injects a short edge on the highlighted throw. It can start a move. Leaving the page drops a pulse that has not expired.</td></tr>
+          <tr><td><code>HOLD back</code></td><td>Return to the menu.</td></tr>
         </tbody>
       </table>
     </section>
@@ -224,7 +230,7 @@
       <p>Live amps against the learned envelope for the bin the door is in. Trip is a time-plus-threshold decision, so inrush skip and hold time are on the same page.</p>
       <figure class="lcd">
         <img src="shots/diag-06.png" width="320" alt="DIAG current load: 1.42 A, cruise bin 38 of 81">
-        <figcaption>Figure 6. DIAG · current load. Live 1.42 A in cruise.</figcaption>
+        <figcaption>Figure 6. DIAG current load. The amp number is the open ADC, not a motor current.</figcaption>
       </figure>
       <table>
         <thead>
@@ -232,9 +238,9 @@
         </thead>
         <tbody>
           <tr><td><code>DIAG · current load</code></td><td>Header left.</td></tr>
-          <tr><td><code>5 / 15</code></td><td>Header right.</td></tr>
-          <tr><td><code>1.42 A</code></td><td>Hero. Cooked motor current.</td></tr>
-          <tr><td><code>cruise · bin 38 of 81</code></td><td>Motion phase and which obstruction bin the door is in.</td></tr>
+          <tr><td><code>6 / 15</code></td><td>Header right.</td></tr>
+          <tr><td><code>1.42</code></td><td>Hero. Absolute amps, two decimals. The unit is not in the hero.</td></tr>
+          <tr><td><code>cruise - bin 38 of 81</code></td><td>Subtitle. Motion phase and obstruction bin.</td></tr>
           <tr><td>Sparkline + <code>|I| · 8 s</code></td><td>Absolute current, newest at the right (dot). About 8 seconds once the strip is full. The trace scrolls left. The step up is the start of cruise.</td></tr>
           <tr><td><code>bin envelope mean / peak</code> · <code>1.23 / 1.38 A</code></td><td>Learned mean and peak for bin 38.</td></tr>
           <tr><td><code>bin trip · hard ceiling</code> · <code>1.66 A · 2.50 A</code></td><td>This bin’s trip, then the compile-time ceiling.</td></tr>
@@ -242,7 +248,7 @@
           <tr><td><code>zero · scale</code> · <code>1.650 V · 185 mV/A</code></td><td>Stage 1a zero and the fixed ACS712-05B scale.</td></tr>
           <tr><td>Pin strip: <code>GPIO02</code> · <code>T22</code> · <code>ADC1_CH1</code> · <code>10k/20k divider</code></td><td>Pin, terminal, ADC channel, Board A divider.</td></tr>
           <tr><td><code>2 044 / 4095 · 1.65 V</code></td><td>Live raw and volts. Near the rest zero, plus load.</td></tr>
-          <tr><td><code>PRESS recapture zero</code></td><td>Jump to Calibration stage 1a. Motor must be at rest.</td></tr>
+          <tr><td><code>PRESS recapture zero</code></td><td>While the motor is idle, store a new ACS712 zero in RAM. It does not open the calibration stage. Save it from Calibration → Review and save.</td></tr>
           <tr><td><code>HOLD back</code></td><td>Return to the menu.</td></tr>
         </tbody>
       </table>
@@ -253,7 +259,7 @@
       <p>Duty and K1 are separate blocks. Duty must reach zero and current must decay before the relay moves, so the blank timers are on this page.</p>
       <figure class="lcd">
         <img src="shots/diag-07.png" width="320" alt="DIAG pwm direction: 512 of 1023, K1 OPEN">
-        <figcaption>Figure 7. DIAG · pwm · direction. 50% duty, K1 open.</figcaption>
+        <figcaption>Figure 7. DIAG PWM and direction. Duty is 0 while the page is only being viewed.</figcaption>
       </figure>
       <table>
         <thead>
@@ -261,17 +267,15 @@
         </thead>
         <tbody>
           <tr><td><code>DIAG · pwm · direction</code></td><td>Header left.</td></tr>
-          <tr><td><code>6 / 15</code></td><td>Header right.</td></tr>
-          <tr><td><code>512 / 1023</code></td><td>Hero. Live duty in 10-bit counts.</td></tr>
-          <tr><td><code>50% duty · 15 kHz · 10-bit</code></td><td>Percent, carrier, resolution. Carrier is compile-time. It is not a setting.</td></tr>
-          <tr><td><code>K1 OPEN</code> (amber)</td><td>Direction relay commanded open. Amber because the coil is energised.</td></tr>
-          <tr><td><code>coil energised · settled 4.2 s</code></td><td>K1 has been in this state long enough to be settled.</td></tr>
-          <tr><td><code>phase</code> · <code>cruise · N cnt left</code></td><td>Profile phase and remaining counts to the destination marker. Not a cruise-time timer.</td></tr>
+          <tr><td><code>7 / 15</code></td><td>Header right.</td></tr>
+          <tr><td><code>512</code></td><td>Hero. Live duty in 10-bit counts. The figure’s <code>512 / 1023</code> puts the scale in the hero; the live subtitle carries it.</td></tr>
+          <tr><td><code>/ 1023 - 15 kHz - 10-bit</code></td><td>Subtitle. Carrier is compile-time.</td></tr>
+          <tr><td><code>K1 OPEN</code> or <code>K1 CLOSE</code></td><td>Right side of the hero. Commanded relay state.</td></tr>
+          <tr><td><code>phase</code> · <code>cruise - 4200 ms</code></td><td>Phase name and how long the door has been in it. Not remaining counts.</td></tr>
           <tr><td><code>blank before / after direction</code> · <code>100 / 100 ms</code></td><td>PWM-off windows around a K1 change. Never reverse K1 without this blanking.</td></tr>
           <tr><td><code>relay settle</code> · <code>25 ms</code></td><td>Wait after K1 before PWM may rise.</td></tr>
-          <tr><td><code>shaft (supporting)</code> · <code>1.7 rev/s CCW · 12 690 cnt</code></td><td>Encoder as a supporting signal on this page. The focused page is PWM.</td></tr>
-          <tr><td>Pin strip: <code>GPIO16 → PWM → 6N137</code> · <code>GPIO21 → DIR → U4</code></td><td>PWM path onto Board B, and direction into U4.</td></tr>
-          <tr><td><code>16: PWM · 21: HIGH</code></td><td>GPIO16 is toggling. GPIO21 is HIGH for open on this build.</td></tr>
+          <tr><td><code>shaft (supporting)</code> · <code>1.7 rev/s - 12690 cnt</code></td><td>Encoder speed and position. Direction is not named on this row.</td></tr>
+          <tr><td>Pin strip: <code>GPIO16 -&gt; PWM -&gt; 6N137 - GPIO21 -&gt; DIR</code></td><td>Second line is <code>16: PWM - 21: HIGH</code> for open, or <code>LOW</code> for close.</td></tr>
           <tr><td><code>HOLD back</code></td><td>Return to the menu. This page does not command the motor.</td></tr>
         </tbody>
       </table>
@@ -279,10 +283,10 @@
 
     <section class="shot">
       <h2>8. Jog by time</h2>
-      <p>Owns the motor. Each EC11 detent (or web − / +) queues a fixed run time at jog duty. Same-direction clicks add to that queue. Opposite clicks subtract; when the queue is gone, that click reverses through the normal PWM-off, decay, blank, and K1 settle windows. PRESS while idle cycles duty (5–25%) and time per detent (200–1000&nbsp;ms). <strong>While that timed move is running</strong>, the shaft encoder is not polled, so I²C NACKs cannot stretch the queue. Idle on this page still reads the AS5600 (same as most diagnostic screens). After PWM stops, one catch-up read refreshes STATUS. Markers and the learned envelope do not start, stop, or abort the move. Current is a live 0–2.50&nbsp;A graph when the ACS712 is sampling; it is display-only. The pin strip reads <code>encoder ignored</code>.</p>
+      <p>Owns the motor. Each EC11 detent queues a fixed run time at jog duty. Same-direction clicks add to that queue. Opposite clicks subtract; when the queue is gone, that click reverses through the normal PWM-off, decay, blank, and K1 settle windows. PRESS while idle cycles duty (5–25%) and time per detent (200–1000&nbsp;ms). <strong>While that timed move is running</strong>, the shaft encoder is not polled, so a quiet bridge cannot stretch the queue. Idle on this page still reads the AS5600. After PWM stops, one catch-up read refreshes STATUS. Markers and the learned envelope do not start, stop, or abort the move. Current is a live 0–2.50&nbsp;A graph when the ACS712 is sampling; it is display-only. The pin strip reads <code>encoder ignored</code>.</p>
       <figure class="lcd">
         <img src="shots/diag-08.png" width="320" alt="DIAG jog by time: MOTOR LIVE, duty percent, step milliseconds, live current graph">
-        <figcaption>Figure 8. DIAG · jog by time. Timed queue. Live firmware titles the page MOTOR LIVE — TIME and omits the travel widget.</figcaption>
+        <figcaption>Figure 8. DIAG jog by time. The title is MOTOR LIVE - TIME even before a jog. Header 8 / 15.</figcaption>
       </figure>
       <table>
         <thead>
@@ -290,13 +294,13 @@
         </thead>
         <tbody>
           <tr><td><code>DIAG · jog by time</code></td><td>Header left.</td></tr>
-          <tr><td><code>7 / 15</code></td><td>Header right.</td></tr>
+          <tr><td><code>8 / 15</code></td><td>Header right.</td></tr>
           <tr><td><code>MOTOR LIVE — TIME</code></td><td>Amber banner. This page owns the motor. Hall and rocker cannot preempt it.</td></tr>
-          <tr><td><code>encoder unused — time per detent</code></td><td>Banner detail. AS5600 I²C is skipped only while the timed queue is moving, not while this page is idle.</td></tr>
+          <tr><td><code>encoder unused - time per detent</code></td><td>Banner detail. The shaft link is skipped only while the timed queue is moving, not while this page is idle.</td></tr>
           <tr><td><code>jog duty · direction</code> · <code>9 % · CLOSE</code></td><td>Jog PWM as a percent of 10-bit full scale (5–25%). K1 for this jog. PRESS while idle highlights this row; TURN changes it.</td></tr>
           <tr><td><code>step · remaining</code> · <code>400 ms · 800 ms</code></td><td>Time added per detent (200–1000&nbsp;ms, 50&nbsp;ms steps) and how much powered time is still queued. Queue caps at 4&nbsp;s. Remaining is wall-clock, not loop ticks.</td></tr>
           <tr><td>Live amp strip · 0–2.50 scale</td><td>ACS712 history. Display-only. Not used to run or stop the jog.</td></tr>
-          <tr><td>Pin strip: <code>GPIO16</code> · <code>GPIO21</code> · <code>encoder ignored</code></td><td>PWM and direction only. No shaft counts on this page.</td></tr>
+          <tr><td>Pin strip: <code>GPIO16 - GPIO21</code> · <code>encoder ignored</code></td><td>This page does not follow the shaft. No shaft counts.</td></tr>
           <tr><td><code>TURN jog</code> or <code>TURN duty</code> / <code>TURN step</code></td><td>Default: CW queues close, CCW queues open. Same way extends. Opposite shortens, then blanks and reverses.</td></tr>
           <tr><td><code>PRESS stop</code> or <code>PRESS edit</code> / <code>PRESS next</code></td><td>While moving: drop PWM on a short click (after debounce, on release). While idle: cycle Jog → duty % → step ms → Jog.</td></tr>
           <tr><td><code>HOLD exit</code></td><td>Stop if moving, save a pending edit, then return to the menu.</td></tr>
@@ -306,21 +310,25 @@
 
     <section class="shot">
       <h2>9. Jog by position</h2>
-      <p>Owns the motor only while the AS5600 ACKs and STATUS shows a magnet that is neither too weak nor too strong. That is not a trusted origin; calibration is not required. The queue is <strong>relative</strong>: each detent is shaft counts in the commanded direction from the live unwrap, not distance from open or close. The pin strip may still show accumulated counts from origin when origin is trusted. Opening this page cancels a leftover time-jog move and forces an encoder poll so the lock banner is not a stale STATUS from a skipped I²C window. Each detent uses the same jog duty (default 64 counts, 16–512 in steps of 16). Same-direction clicks extend the count queue (cap 2048). Opposite clicks subtract, then reverse through the same blanking path as time jog. The stall watchdog is armed when PWM starts so an old timer cannot trip on the first frame. Travel-cap (absolute) is not applied on this page. If I²C fails or STATUS drops out of range, PWM stops immediately without latching a sensor fault. While locked, the banner title is <code>ENCODER REQUIRED</code> and the subtitle names the check that failed. No dedicated LCD shot in this set; chrome matches time jog with counts in place of milliseconds.</p>
+      <p>Owns the motor only while UART frames are fresh and STATUS shows a magnet that is neither too weak nor too strong. That is not a trusted origin; calibration is not required. The queue is <strong>relative</strong>: each detent is shaft counts in the commanded direction from the live unwrap, not distance from open or close. The pin strip may still show accumulated counts from origin when origin is trusted. Opening this page cancels a leftover time-jog move and forces an encoder poll so the lock banner is not a stale STATUS from a skipped window. Each detent uses the same jog duty (default 64 counts, 16–512 in steps of 16). Same-direction clicks extend the count queue (cap 2048). Opposite clicks subtract, then reverse through the same blanking path as time jog. The stall watchdog is armed when PWM starts so an old timer cannot trip on the first frame. Travel-cap (absolute) is not applied on this page. If the link goes stale or STATUS drops out of range, PWM stops immediately without latching a sensor fault. While locked, the banner title is <code>ENCODER REQUIRED</code> and the subtitle names the check that failed.</p>
+      <figure class="lcd">
+        <img src="shots/diag-10-jog-counts.png" width="320" alt="DIAG jog by position: ENCODER REQUIRED, header 9 of 15">
+        <figcaption>Figure 8.1. DIAG jog by position with no UART frames. Header 9 / 15.</figcaption>
+      </figure>
       <table>
         <thead>
           <tr><th>On screen</th><th>Meaning</th></tr>
         </thead>
         <tbody>
           <tr><td><code>DIAG · jog by position</code></td><td>Header left.</td></tr>
-          <tr><td><code>8 / 15</code></td><td>Header right.</td></tr>
-          <tr><td><code>MOTOR LIVE — COUNTS</code></td><td>Amber banner when I²C ACK and STATUS are good. TURN jogs.</td></tr>
+          <tr><td><code>9 / 15</code></td><td>Header right.</td></tr>
+          <tr><td><code>MOTOR LIVE - COUNTS</code></td><td>Amber banner when the UART link is fresh and STATUS is good. TURN jogs.</td></tr>
           <tr><td><code>stops if encoder is lost</code></td><td>Banner detail when the sensor is good.</td></tr>
           <tr><td><code>ENCODER REQUIRED</code></td><td>Amber banner. Jog is locked. TURN does not move the motor.</td></tr>
-          <tr><td><code>I2C NACK - chip unread at 0x36</code></td><td>Banner detail. The AS5600 did not ACK. Not a magnet STATUS flag. Bus time is the 10&nbsp;ms Wire timeout on a failed transfer; too-weak/too-strong do not change that time.</td></tr>
-          <tr><td><code>STATUS: magnet too weak</code></td><td>Banner detail. Chip ACKed. STATUS bit “too weak.” Angle was read and discarded.</td></tr>
-          <tr><td><code>STATUS: magnet too strong</code></td><td>Banner detail. Chip ACKed. STATUS bit “too strong.”</td></tr>
-          <tr><td><code>STATUS: magnet lost</code></td><td>Banner detail. Chip ACKed. Magnet-detect bit clear (and not the too-weak/too-strong pair).</td></tr>
+          <tr><td><code>Encoder link stale - no UART frames</code></td><td>Banner detail when the bridge has gone quiet. Not a magnet STATUS flag.</td></tr>
+          <tr><td><code>STATUS: magnet too weak</code></td><td>Banner detail. Frames are arriving. STATUS is too weak. The angle is not used.</td></tr>
+          <tr><td><code>STATUS: magnet too strong</code></td><td>Banner detail. Frames are arriving. STATUS is too strong.</td></tr>
+          <tr><td><code>STATUS: magnet lost</code></td><td>Banner detail. Frames are arriving. The magnet-detect bit is clear.</td></tr>
           <tr><td>Travel widget</td><td>Shown. Live counts and magnet label on the pin strip (<code>AS5600 T5 / T6</code>).</td></tr>
           <tr><td><code>jog duty · direction</code></td><td>Same 5–25% duty as time jog. Shared setting.</td></tr>
           <tr><td><code>step · remaining</code> · counts</td><td>Relative counts per detent and remaining in the commanded direction. Not a target absolute position.</td></tr>
@@ -332,20 +340,24 @@
 
     <section class="shot">
       <h2>10. Run to limit</h2>
-      <p>Owns the motor. TURN selects open (GPIO17 / upper marker) or close (GPIO03 / lower marker). PRESS while idle starts a run at jog duty through the same PWM-off, decay, blank, and K1 settle windows as every other direction change. PRESS while moving drops PWM. HOLD cancels and returns to the menu. The run stops itself when the destination marker is made after debounce. It does not creep, snug, or re-sync origin. Calibration is not required. The shaft encoder is not polled while the run is moving, so an I²C NACK cannot abort it. Idle on this page still reads the AS5600. After PWM stops, one catch-up read refreshes STATUS. Start is refused if that destination marker is already made. Both markers still latch <code>LimitHit</code>. Hard overcurrent and the move timeout still apply. Stall, travel-cap, and the learned envelope do not. Current is a live 0–2.50&nbsp;A graph when the ACS712 is sampling; it is display-only except for the hard ceiling. The pin strip reads <code>encoder ignored</code>. Duty is the shared jog-duty setting (5–25%), not cruise.</p>
+      <figure class="lcd">
+        <img src="shots/diag-11-run-limit.png" width="320" alt="DIAG run to limit, header 10 of 15">
+        <figcaption>Figure 9.1. DIAG run to limit before PRESS. Header 10 / 15. With no encoder reference the page falls back to jog.</figcaption>
+      </figure>
+      <p>Owns the motor. TURN selects open (GPIO17) or close (GPIO03). PRESS starts through the existing current-decay, PWM-blank, and relay-settle sequence. With healthy encoder readings for 300 ms, calibrated markers, and a trusted position or physical marker reference, the motor ramps from the greater of creep/minimum duty to Motion profile cruise duty over Accelerate. Measured speed and remaining distance trigger the Decelerate curve back to creep before the destination marker. The approach distance integrates the Hermite slowdown using measured speed and creep speed estimated from the duty ratio, plus marker tolerance. This predicts an approach window; it is not closed-loop speed control. The marker cuts PWM immediately. Without those prerequisites, jog fallback retains constant jog duty and skips encoder polling. PRESS stops immediately; HOLD stops and exits. Both modes refuse an already-active destination and retain both-marker, hard-overcurrent, and timeout checks. Profiled motion also stops on encoder loss, wrong-direction feedback, and stall. Saved bounds guide slowdown rather than terminating this diagnostic: if the marker estimate is passed, duty stays at or below creep until the real switch, operator stop, or fault. The screen reports <code>past saved marker - recalibrate</code> and invalidates position trust when motion stops. Automatic operation retains its travel-limit guard. Neither mode drives past the marker for snug or uses the learned envelope. Unmonitored movement invalidates position trust.</p>
       <table>
         <thead>
           <tr><th>On screen</th><th>Meaning</th></tr>
         </thead>
         <tbody>
           <tr><td><code>DIAG · run to limit</code></td><td>Header left.</td></tr>
-          <tr><td><code>9 / 15</code></td><td>Header right.</td></tr>
+          <tr><td><code>10 / 15</code></td><td>Header right.</td></tr>
           <tr><td><code>MOTOR LIVE — LIMIT</code></td><td>Amber banner. This page owns the motor. Hall and rocker cannot preempt it.</td></tr>
-          <tr><td><code>encoder unused — stop on marker</code></td><td>Banner detail. AS5600 I²C is skipped only while the run is moving. A refused start (already at that marker) replaces this line with the hint.</td></tr>
+          <tr><td><code>profile — stop on marker</code> / <code>jog fallback — not ready</code></td><td>Shows the selected operating mode. A refused start replaces this line with the hint.</td></tr>
           <tr><td>Open / close tiles</td><td>TURN highlights the end to run toward. Live marker state: <code>CLEAR</code> or <code>AT MARK</code>.</td></tr>
-          <tr><td><code>jog duty · phase</code></td><td>Shared 5–25% jog PWM and the live blanking or run-to-limit phase.</td></tr>
+          <tr><td><code>PWM now / peak</code> and <code>motion</code></td><td>Actual commanded duty, selected peak, and motion phase including deceleration/approach.</td></tr>
           <tr><td>Live amp strip · 0–2.50 scale</td><td>ACS712 history. Display-only except hard overcurrent.</td></tr>
-          <tr><td>Pin strip: <code>GPIO16</code> · <code>GPIO21</code> · <code>encoder ignored</code></td><td>PWM and direction only.</td></tr>
+          <tr><td>Pin strip: <code>GPIO16</code> · <code>GPIO21</code> · <code>encoder monitored</code> / <code>jog if no reference</code></td><td>Indicates whether the run uses encoder feedback.</td></tr>
           <tr><td><code>TURN select</code></td><td>Idle only. Ignored while moving so a detent does not abort.</td></tr>
           <tr><td><code>PRESS run</code> / <code>PRESS stop</code></td><td>Idle: start toward the highlighted end. Moving: drop PWM.</td></tr>
           <tr><td><code>HOLD exit</code></td><td>Stop if moving, then return to the menu.</td></tr>
@@ -358,7 +370,7 @@
       <p>Plastic bottle between the doors. Same envelope rules as Main. Does not write the learned table. Learn runs assume a clear path. This test is not a substitute for them.</p>
       <figure class="lcd">
         <img src="shots/diag-09.png" width="320" alt="DIAG obstruction test: TRIPPED REVERSED at bin 41">
-        <figcaption>Figure 9. DIAG · obstruction test. Close trip, reversed, opening.</figcaption>
+        <figcaption>Figure 9. DIAG obstruction test while idle. Hero READY, and the subtitle says to close first. Table writes stay disabled.</figcaption>
       </figure>
       <table>
         <thead>
@@ -366,16 +378,16 @@
         </thead>
         <tbody>
           <tr><td><code>DIAG · obstruction test</code></td><td>Header left.</td></tr>
-          <tr><td><code>10 / 15</code></td><td>Header right.</td></tr>
-          <tr><td><code>TRIPPED — REVERSED</code></td><td>Amber banner title. Close obstruction fired. Reverse is in progress or just finished.</td></tr>
-          <tr><td><code>Close obstruction at bin 41 · 2.11 A vs trip 1.65 A</code></td><td>Where and how far over trip.</td></tr>
+          <tr><td><code>11 / 15</code></td><td>Header right.</td></tr>
+          <tr><td><code>TRIPPED</code></td><td>Hero after a learned obstruction. The figure’s <code>TRIPPED — REVERSED</code> is an older title.</td></tr>
+          <tr><td><code>OBSTRUCTION - 2.11 A vs trip 1.65</code></td><td>Subtitle. Fault name, live amps, and the bin trip. Opening is <code>OBSTRUCTION OPEN</code>. A second close trip is <code>OBSTRUCTION x2</code>. While the motor is running the hero is <code>MOTOR LIVE - TEST</code>. Idle and clear, it is <code>READY</code> / <code>close first - table writes disabled</code>.</td></tr>
           <tr><td><code>test load</code> · <code>plastic bottle between doors</code></td><td>Specified test article. Not a body part, not a tool.</td></tr>
           <tr><td><code>expected close / open</code> · <code>reverse once / fault first trip</code></td><td>Close reverses once. Open faults on the first trip. Same as Main.</td></tr>
-          <tr><td><code>result this run</code> · <code>reversed, then opened to marker</code></td><td>What this test actually did.</td></tr>
+          <tr><td><code>result</code></td><td>Name of the last fault event, including <code>none</code>.</td></tr>
           <tr><td><code>table writes · hard ceiling</code> · <code>disabled · 2.50 A armed</code></td><td>A deliberate obstruction cannot be taught as load. The ceiling stays on.</td></tr>
           <tr><td>Pin strip: <code>GPIO02 current</code> · <code>GPIO16 pwm</code> · <code>GPIO21 dir</code></td><td>Signals this test uses.</td></tr>
           <tr><td><code>1.02 A · opening</code></td><td>Live current and direction after reverse.</td></tr>
-          <tr><td><code>PRESS run again</code></td><td>Start another close into the bottle.</td></tr>
+          <tr><td><code>PRESS run</code></td><td>While idle, start a close. While the motor is running, command open.</td></tr>
           <tr><td><code>HOLD exit</code></td><td>Cancel if live, then return to the menu.</td></tr>
         </tbody>
       </table>
@@ -386,7 +398,7 @@
       <p>Learned envelope as a curve. Breakaway at the open end and seal loading at the close end are the shape you want. A bump in the middle is a bind. The grey block past the close marker is travel the learn runs never enter, because snug is a separate window.</p>
       <figure class="lcd">
         <img src="shots/diag-10.png" width="320" alt="DIAG table close graph: mean, sigma, trip, peak, position">
-        <figcaption>Figure 10. DIAG · table · close. Empty-rack table, live at bin 44.</figcaption>
+        <figcaption>Figure 10. DIAG table close. No learned table is stored, so the graph has nothing to draw.</figcaption>
       </figure>
       <table>
         <thead>
@@ -394,7 +406,7 @@
         </thead>
         <tbody>
           <tr><td><code>DIAG · table · close</code></td><td>Header left. Close-direction envelope.</td></tr>
-          <tr><td><code>11 / 15</code></td><td>Header right. Menu item 11 is this pair of graphs.</td></tr>
+          <tr><td><code>12 / 15</code></td><td>Header right. TURN swaps to the open graph, which counts as 13 / 15.</td></tr>
           <tr><td><code>1A</code> / <code>2A</code> on the Y axis</td><td>Current scale. The window is 0.7–2.6&nbsp;A so the curve is readable on 170 pixels.</td></tr>
           <tr><td>Dashed red line + <code>2.50 max</code></td><td>Compile-time hard ceiling. Not a learned value.</td></tr>
           <tr><td>Blue <code>mean</code> curve</td><td>Merged mean current per bin from the learn runs.</td></tr>
@@ -420,7 +432,7 @@
       <p>Same table, other direction. Breakaway is now at the closed end, where the door pulls out of the seal. The unvisited block moves to the open end. Two independent tables are why both views exist.</p>
       <figure class="lcd">
         <img src="shots/diag-11.png" width="320" alt="DIAG table open graph">
-        <figcaption>Figure 11. DIAG · table · open. Breakaway at the closed end.</figcaption>
+        <figcaption>Figure 11. DIAG table open. Same empty table. Header 13 / 15.</figcaption>
       </figure>
       <table>
         <thead>
@@ -428,7 +440,7 @@
         </thead>
         <tbody>
           <tr><td><code>DIAG · table · open</code></td><td>Header left.</td></tr>
-          <tr><td><code>12 / 15</code></td><td>Header right.</td></tr>
+          <tr><td><code>13 / 15</code></td><td>Header right.</td></tr>
           <tr><td>Graph, Y labels, <code>2.50 max</code>, legend</td><td>Same series as the close graph. Shape differs: peak at the closed end.</td></tr>
           <tr><td>Dark block near <code>OPEN</code></td><td>Bins before the open marker. Open-direction learn runs never visit them.</td></tr>
           <tr><td><code>valid bins · runs merged</code> · <code>78 of 81 · 3</code></td><td>Open-direction bins with data (bins at and after the open marker) and merged run count.</td></tr>
@@ -445,7 +457,7 @@
       <p>An input with no other home. Detent scale is bench-calibrated, so raw quadrature and the scaled count sit side by side.</p>
       <figure class="lcd">
         <img src="shots/diag-12.png" width="320" alt="DIAG ec11: plus 37 detents, SW released, timeout 5 min">
-        <figcaption>Figure 12. DIAG · ec11. Detent scale 100 / 400. Display timeout 5 min.</figcaption>
+        <figcaption>Figure 12. DIAG EC11. There is no display-timeout row. Header 14 / 15.</figcaption>
       </figure>
       <table>
         <thead>
@@ -453,17 +465,15 @@
         </thead>
         <tbody>
           <tr><td><code>DIAG · ec11</code></td><td>Header left.</td></tr>
-          <tr><td><code>13 / 15</code></td><td>Header right.</td></tr>
-          <tr><td><code>+37</code></td><td>Hero. Scaled detents since reset. Sign is CW positive on this shot.</td></tr>
-          <tr><td><code>detents since reset · CW</code></td><td>What the hero counts, and last turn sense.</td></tr>
-          <tr><td><code>SW released</code></td><td>Knob switch is up.</td></tr>
-          <tr><td><code>last press 180 ms</code></td><td>Duration of the last PRESS (under the HOLD threshold).</td></tr>
+          <tr><td><code>14 / 15</code></td><td>Header right.</td></tr>
+          <tr><td><code>+37</code></td><td>Hero. Scaled detents since this page was zeroed.</td></tr>
+          <tr><td><code>detents since reset</code></td><td>Subtitle. The figure’s <code>CW</code> tag is not on the live subtitle.</td></tr>
+          <tr><td><code>SW released</code> or <code>SW down</code></td><td>Right side of the hero.</td></tr>
           <tr><td><code>raw quadrature</code> · <code>134 counts</code></td><td>Unscaled CLK/DT edges. Compare with the detent hero to check the scale.</td></tr>
           <tr><td><code>detent scale</code> · <code>100 / 400</code></td><td>Quadrature-to-detent fraction from <code>ec11_calibration.h</code> (<code>kEc11DetentScaleNumerator</code> / <code>kEc11DetentScaleDenominator</code>). 100/400 is one detent per four edges.</td></tr>
           <tr><td><code>debounce</code> · <code>25 ms</code></td><td>SW debounce.</td></tr>
-          <tr><td><code>display timeout</code> · <code>5 min · 3:41 remaining</code></td><td>Idle blanking setting and time left until GPIO38 backlight and GPIO15 panel power drop. Default is 5 minutes.</td></tr>
-          <tr><td>Pin strip: <code>GPIO11 CLK</code> · <code>GPIO12 DT</code> · <code>GPIO13 SW</code> · <code>on-board</code></td><td>EC11 on the T-Display-S3, not a Board A terminal.</td></tr>
-          <tr><td><code>1 · 0 · HIGH</code></td><td>Live CLK, DT, SW. SW HIGH is released with pull-up.</td></tr>
+          <tr><td><code>hold window - last down</code> · <code>400-1500 ms - last 180 ms</code></td><td>HOLD starts and ends, and how long the last press was down. Display timeout is not on this page.</td></tr>
+          <tr><td>Pin strip: <code>GPIO11 CLK - GPIO12 DT - GPIO13 SW - on-board</code></td><td>Second line is <code>on-board header</code>. EC11 is not a Board A screw.</td></tr>
           <tr><td><code>PRESS zero count</code></td><td>Reset the detent hero to 0. Does not change calibration constants.</td></tr>
           <tr><td><code>HOLD back</code></td><td>Return to the menu.</td></tr>
         </tbody>
@@ -471,39 +481,11 @@
     </section>
 
     <section class="shot">
-      <h2>15. Network and OTA</h2>
-      <p>Setup surface. The steel lid can block the onboard antenna, so that note is on the screen, not only in the build docs. When SoftAP is serving, this page shows the join password in clear (default <code>reserved</code>). The AP name defaults to <code>PrivateReserve</code>. After join, open <code>http://192.168.4.1/</code>. PRESS rejoin retries the stored STA SSID. To drop that SSID, use Settings → Service → Clear station Wi-Fi, then reboot.</p>
-      <figure class="lcd">
-        <img src="shots/diag-13.png" width="320" alt="DIAG network: 192.168.1.42 STA house-iot">
-        <figcaption>Figure 13. DIAG · network. STA joined, OTA idle-only.</figcaption>
-      </figure>
-      <table>
-        <thead>
-          <tr><th>On screen</th><th>Meaning</th></tr>
-        </thead>
-        <tbody>
-          <tr><td><code>DIAG · network</code></td><td>Header left.</td></tr>
-          <tr><td><code>14 / 15</code></td><td>Header right.</td></tr>
-          <tr><td><code>192.168.1.42</code> (green)</td><td>Hero. Station address when STA joined.</td></tr>
-          <tr><td><code>STA · house-iot · −63 dBm</code></td><td>Role, stored SSID, RSSI.</td></tr>
-          <tr><td><code>mDNS</code> · <code>private-reserve.local</code></td><td>mDNS name for HTTP on the joined LAN.</td></tr>
-          <tr><td><code>fallback AP · web clients</code> · <code>PrivateReserve idle · 1</code></td><td>SoftAP name, idle because STA joined, and one HTTP client. If SoftAP is the live link, this row is <code>join password</code> and the WPA2 PSK (default <code>reserved</code>) instead.</td></tr>
-          <tr><td><code>OTA</code> · <code>idle only · armed</code></td><td>OTA is allowed only while the motor is idle. Armed means the endpoint is listening.</td></tr>
-          <tr><td><code>antenna</code> · <code>onboard · lid must be open</code></td><td>No external SMA. Close the steel lid and RSSI can collapse.</td></tr>
-          <tr><td>Pin strip: <code>onboard radio</code> · <code>no external SMA</code> · <code>0 Ω jumper not moved</code></td><td>Antenna path as shipped. Do not move the 0&nbsp;Ω jumper unless you fit an external antenna.</td></tr>
-          <tr><td><code>STA joined</code></td><td>Live radio role.</td></tr>
-          <tr><td><code>PRESS rejoin</code></td><td>Retry STA join with the stored SSID. If join fails, SoftAP starts. This does not clear the stored password. To wipe station credentials, use <a href="settings.html">Settings</a> → Service → Clear station Wi-Fi, then reboot from that result screen or from Reboot controller.</td></tr>
-          <tr><td><code>HOLD back</code></td><td>Return to the menu.</td></tr>
-        </tbody>
-      </table>
-    </section>
-
-    <section class="shot">
-      <h2>16. Stored calibration</h2>
-      <p>Answers whether this controller may run automatically, and why not. Stale entries name the value that invalidated them.</p>
+      <h2>15. Stored calibration</h2>
+      <p>Read-only list of what is stored. It does not name which setting made a table stale. The footer says <code>PRESS open</code>; that press does not leave this page.</p>
       <figure class="lcd">
         <img src="shots/diag-14.png" width="320" alt="DIAG calibration status: loaded table stale since cruise duty change">
-        <figcaption>Figure 14. DIAG · calibration. Loaded table stale after cruise duty 512 → 544.</figcaption>
+        <figcaption>Figure 14. DIAG stored calibration. Header 16 / 15. PRESS open does not leave this page.</figcaption>
       </figure>
       <table>
         <thead>
@@ -511,18 +493,40 @@
         </thead>
         <tbody>
           <tr><td><code>DIAG · calibration</code></td><td>Header left.</td></tr>
-          <tr><td><code>15 / 15</code></td><td>Header right. Last detail screen.</td></tr>
-          <tr><td>Green pip + <code>Direction · origin · span</code> + <code>OK</code></td><td>Stages 2–4 stored and valid.</td></tr>
-          <tr><td>Green pip + <code>Marker edges (both)</code> + <code>± 6 CNT</code></td><td>Open/close probe spread still inside tolerance. The value column shows the open-side figure on this shot.</td></tr>
-          <tr><td>Green pip + <code>Closed seated · by current</code> + <code>OK</code></td><td>Stage 5 method still current-rise.</td></tr>
-          <tr><td>Green pip + <code>Stroke 32.0 in → 631 cnt/in</code> + <code>OK</code></td><td>Stage 6 still matches the stored span.</td></tr>
-          <tr><td>Green pip + <code>Obstruction table — empty racks</code> + <code>ARMED</code></td><td>Empty envelope is in service.</td></tr>
-          <tr><td>Amber pip + highlight + <code>Obstruction table — loaded racks</code> + <code>STALE</code></td><td>Selected. Loaded table is not usable.</td></tr>
-          <tr><td>Grey pip + <code>stale since cruise duty 512 → 544</code></td><td>Why. A motion-profile change invalidates both tables. This row names the field that did it.</td></tr>
-          <tr><td>Pin strip: <code>NVS</code> · <code>format v3</code> · <code>written 41 boots ago</code></td><td>Where the blob lives, format, age in boots (no RTC).</td></tr>
-          <tr><td><code>3.6 kB blob</code></td><td>Stored size.</td></tr>
-          <tr><td><code>PRESS open</code></td><td>Jump to the matching Calibration stage for the highlighted row.</td></tr>
-          <tr><td><code>HOLD back</code></td><td>Return to the menu.</td></tr>
+          <tr><td><code>16 / 15</code></td><td>Header right. The counter was not extended when this page and Boot position test were added.</td></tr>
+          <tr><td><code>Direction - origin - span</code> · <code>ok</code> or <code>needed</code></td><td>Both markers stored.</td></tr>
+          <tr><td><code>Marker edges (both)</code> · <code>+/- N cnt</code></td><td>Open-marker probe spread.</td></tr>
+          <tr><td><code>Closed seated</code> · <code>current</code>, <code>stall</code>, or <code>needed</code></td><td>The method word from calibration, not a separate OK.</td></tr>
+          <tr><td><code>Stroke</code> · counts per inch or <code>needed</code></td><td>Derived scale when stage 6 is stored.</td></tr>
+          <tr><td><code>Spring take-up</code> · inches or <code>optional</code></td><td>Skip is allowed.</td></tr>
+          <tr><td><code>Obstruction table - empty racks</code> · <code>armed</code>, <code>stale</code>, or missing</td><td>The table automatic motion uses. The page does not say which edit made it stale.</td></tr>
+          <tr><td><code>Obstruction table - loaded racks</code></td><td>Same words for the second table. The figure’s “stale since cruise duty” row is not on this screen.</td></tr>
+          <tr><td><code>NVS format v6</code> · <code>blob</code></td><td>Last row.</td></tr>
+          <tr><td>Pin strip: <code>NVS - format v6</code> · <code>SOM ready</code> or <code>needs setup</code></td><td>Whether automatic motion is allowed.</td></tr>
+          <tr><td><code>PRESS open</code> · <code>HOLD back</code></td><td>The footer offers PRESS. It does not open a calibration stage. HOLD returns to the menu.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="shot">
+      <h2>16. Boot position test</h2>
+      <p>Last menu item. It moves the door. The hero is <code>POSITION UNKNOWN</code>, <code>POSITION KNOWN</code>, <code>WAITING FOR MOVE</code>, <code>PATH CLEAR?</code>, <code>JOGGING</code>, <code>REFERENCING</code>, or a fault name. The subtitle while idle is <code>Jog to position; then establish</code>. Tiles are the open and close limit switches, <code>TRIPPED</code> or <code>CLEAR</code>.</p>
+      <figure class="lcd">
+        <img src="shots/diag-18-boot.png" width="320" alt="DIAG boot position test: POSITION UNKNOWN, both limit tiles TRIPPED, header 17 of 15">
+        <figcaption>Figure 17. DIAG boot position test. Header 17 / 15. Both tiles read TRIPPED because the switches are not wired.</figcaption>
+      </figure>
+      <table>
+        <thead>
+          <tr><th>On screen</th><th>Meaning</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>17 / 15</code></td><td>Header right. Past the counter’s end.</td></tr>
+          <tr><td><code>Jog OPEN</code> / <code>Jog CLOSE</code></td><td><code>step</code>, or <code>AT LIMIT</code> when that switch is made. PRESS jogs that way. PRESS while moving stops.</td></tr>
+          <tr><td><code>Simulate boot</code> · <code>test</code> or <code>waiting for move</code></td><td>PRESS twice. The hero asks <code>PATH CLEAR?</code> on the first press.</td></tr>
+          <tr><td><code>Measure release edge</code> · <code>ready</code> or <code>not ready</code></td><td>PRESS twice starts the release-edge measurement when the door is ready.</td></tr>
+          <tr><td><code>Release edges: Cal save</code> · <code>O:needed C:needed</code></td><td><code>measured</code> after that edge has been saved with calibration.</td></tr>
+          <tr><td><code>PRESS clear fault</code></td><td>Shown when a fault other than position-unknown is latched.</td></tr>
+          <tr><td><code>HOLD exit</code> or <code>HOLD stop</code></td><td>Leave the page. A running move is cancelled.</td></tr>
         </tbody>
       </table>
     </section>
@@ -530,8 +534,8 @@
     <h2>17. Related</h2>
     <nav class="links">
       <ul>
-        <li><a href="index.html">Software overview</a> — full web UI, figure 1</li>
-        <li><a href="settings.html">Settings</a> — clear station Wi-Fi and reboot</li>
+        <li><a href="index.html">Software overview</a></li>
+        <li><a href="settings.html">Settings</a> — review, service, and reboot</li>
         <li><a href="board-a/index.html">Board A</a> — T7, T8, T9/T10, T20–T23</li>
       </ul>
     </nav>

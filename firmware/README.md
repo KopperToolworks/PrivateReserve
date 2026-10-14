@@ -1,10 +1,17 @@
 # Production firmware
 
 Operator image for the LilyGo T-Display-S3 on Board A. PlatformIO env
-`tdisplay_s3_prod`.
+`tdisplay_s3_prod_uart`.
 
-A prebuilt binary is in [`images/tdisplay_s3_prod.bin`](images/tdisplay_s3_prod.bin).
-Rebuild from source if you need a fresh image.
+A prebuilt binary is in [`images/tdisplay_s3_prod_uart.bin`](images/tdisplay_s3_prod_uart.bin).
+This is an exported snapshot of the current shop `firmware/` source and uses the
+XIAO UART encoder bridge. In the shop repository, build/flash from the root
+`firmware/` project. Run this directory's `publish.sh` to refresh the public
+sources and binary together. `images/SHA256SUMS` identifies the exported binaries; `tdisplay_s3_prod.bin` is
+an identical compatibility copy of the UART binary.
+
+The default environment is `tdisplay_s3_prod_uart`. Generic `tdisplay_s3_prod` is a UART alias. Direct I²C is explicitly legacy.
+Production environments are defined in `production.ini`.
 
 ## NO bench calibration
 
@@ -65,37 +72,13 @@ a normal stop. Calibration/position/fault prerequisites remain in force; this is
 not a calibration-independent override. Timing describes the PWM command, not
 measured leaf stopping distance through the spring coupling.
 
-## SoftAP (no site Wi-Fi yet)
-
-| Item | Value |
-|------|-------|
-| Name | `PrivateReserve` |
-| Password | `reserved` |
-| HTTP | `http://192.168.4.1/` |
-| Set site Wi-Fi | `http://192.168.4.1/wifi` |
-
-The join password is on the LCD (Settings → Network).
-
 ## Build and flash
 
 ```bash
-cd client/firmware
-../../bin/pio run -e tdisplay_s3_prod
-../../bin/pio run -e tdisplay_s3_prod -t upload --upload-port /dev/ttyACM0
+cd firmware
+pio run -e tdisplay_s3_prod_uart
+pio run -e tdisplay_s3_prod_uart -t upload --upload-port /dev/ttyACM0
 ```
-
-After the board has joined site Wi-Fi:
-
-```bash
-../../bin/pio run -e tdisplay_s3_prod_ota -t upload
-```
-
-OTA host is `private-reserve.local`. Auth is `reserve-ota` in
-[`src/wifi_secrets.h`](src/wifi_secrets.h) unless you change it.
-
-That file is committed here. Station SSID and password are empty. SoftAP
-name and password are the public defaults (`PrivateReserve` / `reserved`).
-Do not put a site network in this copy.
 
 ## Remote AS5600 (XIAO UART bridge)
 
@@ -132,5 +115,3 @@ cd ../client/firmware
 
 Field cable: XIAO **D6 TX** → Board A **T9 / GPIO44**; **GND**; **5V** from **T15/T14**.
 AS5600 on XIAO **D4/D5** + **3V3**.
-
-OTA: `tdisplay_s3_prod_uart_ota`

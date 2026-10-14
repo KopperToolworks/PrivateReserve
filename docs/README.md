@@ -1,7 +1,12 @@
 # Operator docs
 
-HTML lives in [`html/`](html/). PDF guides live in [`pdf/`](pdf/). Edit the
-HTML under [`html/`](html/), then rebuild.
+PDF guides live in [`pdf/`](pdf/). Published HTML lives in [`html/`](html/).
+
+In this shop checkout, edit `docs/Software/` and `docs/Board_A/`,
+`docs/Board_B/`, and `docs/Board_C/`, then rebuild. The build copies those
+chapters into `html/` and overwrites anything edited there directly. In a
+published tree that does not contain the shop `docs/` folder, `html/` is the
+source.
 
 ## Guides
 
@@ -43,5 +48,7 @@ npm install
 npm run build
 ```
 
-`html/` is the source. The script rebuilds the combined HTML pages and the
-PDFs (`pdf/Software_User_Manual.pdf` and `pdf/Wiring_Guide.pdf`).
+The script rebuilds the combined HTML pages and the PDFs
+(`pdf/Software_User_Manual.pdf` and `pdf/Wiring_Guide.pdf`). In this shop
+checkout it copies from `docs/Software/` and `docs/Board_A/`, `docs/Board_B/`,
+and `docs/Board_C/` first.

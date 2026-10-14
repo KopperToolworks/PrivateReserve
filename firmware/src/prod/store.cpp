@@ -1,10 +1,9 @@
 #include "store.h"
-#include "spring_takeup.h"
 
 #include <Preferences.h>
 #include <cstring>
-#include <cstddef>
-#include <esp_task_wdt.h>
+#include <vector>
+#include <cstdio>
 
 #if __has_include("wifi_secrets.h")
 #include "wifi_secrets.h"
@@ -19,76 +18,69 @@ namespace {
 Preferences nvs;
 constexpr const char* kNs = "prsv";
 
-void clearTable(LoadTable& t) {
-  t = LoadTable{};
-}
-
-bool printableCString(const char* s, size_t cap, size_t min_len) {
-  const size_t n = strnlen(s, cap);
-  if (n < min_len || n >= cap) {
+bool saveBlob(const char* key, const void* data, size_t length, char* error, size_t cap) {
+  if (nvs.getBytesLength(key) == length) {
+    std::vector<uint8_t> old(length);
+    if (nvs.getBytes(key, old.data(), length) == length && !memcmp(old.data(), data, length)) {
+      error[0] = 0; return true;
+    }
+  }
+  if (nvs.putBytes(key, data, length) != length) {
+    snprintf(error, cap, "%s write failed; free entries %u", key, unsigned(nvs.freeEntries()));
     return false;
   }
-  for (size_t i = 0; i < n; ++i) {
-    const unsigned char c = static_cast<unsigned char>(s[i]);
-    if (c < 0x20 || c > 0x7e) {
-      return false;
-    }
-  }
-  return true;
+  error[0] = 0; return true;
 }
 
-// Mid-struct NVS inserts shift later char[] fields by 2 or 4 bytes.
-// "PrivateReserve" then loads as "ateReserve".
-bool shiftedDefault(const char* got, const char* def) {
-  const size_t n = strlen(def);
-  for (size_t off = 2; off <= 4; off += 2) {
-    if (off < n && strcmp(got, def + off) == 0) {
-      return true;
-    }
-  }
-  return false;
-}
-
-void forceTerm(char* s, size_t n) {
-  if (n) {
-    s[n - 1] = 0;
-  }
-}
-
-void restoreApDefaults(Settings& s, bool& dirty) {
-#if PR_HAS_WIFI_SECRETS
-  const char* ap = kApSsid;
-  const char* pw = kApPassword;
-#else
-  const char* ap = "PrivateReserve";
-  const char* pw = "reserved";
-#endif
-  if (!printableCString(s.wifi_ap_ssid, sizeof(s.wifi_ap_ssid), 1) ||
-      shiftedDefault(s.wifi_ap_ssid, ap)) {
-    strncpy(s.wifi_ap_ssid, ap, sizeof(s.wifi_ap_ssid) - 1);
-    forceTerm(s.wifi_ap_ssid, sizeof(s.wifi_ap_ssid));
-    dirty = true;
-  }
-  if (!printableCString(s.wifi_ap_password, sizeof(s.wifi_ap_password), 0) ||
-      shiftedDefault(s.wifi_ap_password, pw) ||
-      strcmp(s.wifi_ap_password, "reservebench1") == 0) {
-    strncpy(s.wifi_ap_password, pw, sizeof(s.wifi_ap_password) - 1);
-    forceTerm(s.wifi_ap_password, sizeof(s.wifi_ap_password));
-    dirty = true;
-  }
+void clearTable(LoadTable& t) {
+  t = LoadTable{};
 }
 }  // namespace
 
 void Store::copyPendingFromLive() { pending = settings; }
 
 int32_t Store::derivedStepsPerInch() const {
-  return cal.stroke_ok && cal.open_marker_ok && cal.close_marker_ok
-             ? markerCountsPerInch(cal.close_edge_counts, settings.stroke_inches)
-             : 0;
+  if (cal.stroke_ok && settings.stroke_inches > 0.1f &&
+      cal.seated_ok && cal.seated_counts != 0) {
+    const int64_t span = cal.seated_counts < 0
+                             ? -int64_t(cal.seated_counts)
+                             : int64_t(cal.seated_counts);
+    return static_cast<int32_t>(
+        static_cast<float>(span) / settings.stroke_inches + 0.5f);
+  }
+  return cal.steps_per_inch;
+}
+
+int32_t Store::springWindupCounts() const {
+  if (!cal.spring_windup_ok) {
+    return 0;
+  }
+  if (cal.spring_windup_counts > 0) {
+    return cal.spring_windup_counts;
+  }
+  const int32_t spi = derivedStepsPerInch();
+  if (spi <= 0 || cal.spring_windup_inches <= 0.01f) {
+    return 0;
+  }
+  return static_cast<int32_t>(cal.spring_windup_inches *
+                                  static_cast<float>(spi) +
+                              0.5f);
+}
+
+uint32_t Store::springInrushSkipMs() const {
+  uint32_t ms = settings.obstruction_inrush_skip_ms;
+  if (!cal.spring_windup_ok || cal.spring_windup_inches <= 0.01f) {
+    return ms;
+  }
+  // Conservative: ~0.5 in/s at creep — spring slack clears before envelope.
+  const float t_s = cal.spring_windup_inches / 0.5f;
+  const uint32_t spring_ms = static_cast<uint32_t>(t_s * 1000.0f + 0.5f);
+  return spring_ms > ms ? spring_ms : ms;
 }
 
 bool Store::tablesArmed() const {
-  return cal.table_empty_ok && !cal.table_empty_stale;
+  return cal.table_empty_ok && !cal.table_empty_stale &&
+         empty_table.profile_tag == kLoadProfileTag;
 }
 
 bool Store::somReady() const {
@@ -100,7 +92,8 @@ const LoadTable* Store::armedTable() const {
   if (!tablesArmed()) {
     return nullptr;
   }
-  return &empty_table;
+  return cal.table_loaded_ok && !cal.table_loaded_stale && loaded_table.profile_tag == kLoadProfileTag
+             ? &loaded_table : &empty_table;
 }
 
 void Store::markTablesStale() {
@@ -112,9 +105,51 @@ void Store::markTablesStale() {
   }
 }
 
-void Store::begin() {
-  nvs.begin(kNs, false);
+bool Store::begin() {
+  nvs.end();
+  if (!nvs.begin(kNs, false, "prsv_nvs")) {
+    snprintf(reject, sizeof(reject), "application NVS unavailable; USB migration");
+    return false;
+  }
+  if (!nvs.getBool("migrated", false)) {
+    Preferences legacy;
+    // Opening RW permits a fresh installation with no old namespace. No old
+    // records are modified, erased or migrated in place.
+    if (!legacy.begin(kNs, false)) {
+      snprintf(reject, sizeof(reject), "legacy NVS unavailable; migration stopped");
+      return false;
+    }
+    const char* blobs[] = {"set", "cal", "tempty", "tload", "drift"};
+    for (const char* key : blobs) {
+      if (!legacy.isKey(key)) {
+        if (nvs.isKey(key) && !nvs.remove(key)) return false;
+        continue;
+      }
+      const size_t length = legacy.getBytesLength(key);
+      if (!length || length > 8192) {
+        snprintf(reject, sizeof(reject), "migration: invalid %s size", key); return false;
+      }
+      std::vector<uint8_t> bytes(length), verify(length);
+      if (legacy.getBytes(key, bytes.data(), length) != length ||
+          nvs.putBytes(key, bytes.data(), length) != length ||
+          nvs.getBytes(key, verify.data(), length) != length || bytes != verify) {
+        snprintf(reject, sizeof(reject), "migration: %s copy/verify failed", key); return false;
+      }
+    }
+    for (const char* key : {"creep15", "move60"}) {
+      const bool value = legacy.getBool(key, false);
+      if (!nvs.putBool(key, value) || nvs.getBool(key, !value) != value) {
+        snprintf(reject, sizeof(reject), "migration: %s flag failed", key); return false;
+      }
+    }
+    // Commit last. Interrupted copies restart from the untouched legacy source.
+    if (!nvs.putBool("migrated", true) || !nvs.getBool("migrated", false)) {
+      snprintf(reject, sizeof(reject), "migration commit failed"); return false;
+    }
+  }
   load();
+  reject[0] = 0;
+  return true;
 }
 
 void Store::load() {
@@ -127,17 +162,41 @@ void Store::load() {
   }
 #endif
   nvs.getBytes("set", &settings, sizeof(settings));
-  forceTerm(settings.wifi_sta_ssid, sizeof(settings.wifi_sta_ssid));
-  forceTerm(settings.wifi_sta_password, sizeof(settings.wifi_sta_password));
-  forceTerm(settings.wifi_ap_ssid, sizeof(settings.wifi_ap_ssid));
-  forceTerm(settings.wifi_ap_password, sizeof(settings.wifi_ap_password));
-  bool persist = false;
-  restoreApDefaults(settings, persist);
+  // Upgrade the old bench creep default once, preserving custom settings and
+  // allowing an operator to deliberately select 96 again after this upgrade.
+  if (!nvs.getBool("creep15", false)) {
+    if (settings.pwm_creep_duty != 96) {
+      nvs.putBool("creep15", true);
+    } else {
+      settings.pwm_creep_duty = Settings{}.pwm_creep_duty;
+      if (persistSettings()) {
+        nvs.putBool("creep15", true);
+      }
+    }
+  }
+  // Installed-load marker seeks can exceed the old 30-second default.
+  // Migrate once so later operator changes remain authoritative.
+  if (!nvs.getBool("move60", false)) {
+    if (settings.move_timeout_ms != 30000) {
+      nvs.putBool("move60", true);
+    } else {
+      settings.move_timeout_ms = Settings{}.move_timeout_ms;
+      if (persistSettings()) {
+        nvs.putBool("move60", true);
+      }
+    }
+  }
+  if (strcmp(settings.wifi_ap_password, "reservebench1") == 0) {
+    strncpy(settings.wifi_ap_password, "reserved",
+            sizeof(settings.wifi_ap_password) - 1);
+    settings.wifi_ap_password[sizeof(settings.wifi_ap_password) - 1] = 0;
+    persistSettings();
+  }
   cal = CalRecord{};
-  const size_t cal_bytes = nvs.getBytes("cal", &cal, sizeof(cal));
+  nvs.getBytes("cal", &cal, sizeof(cal));
   nvs.getBytes("tempty", &empty_table, sizeof(empty_table));
   nvs.getBytes("tload", &loaded_table, sizeof(loaded_table));
-  if (settings.ec11_hold_min_ms < 150 || settings.ec11_hold_min_ms > 800) {
+  if (settings.ec11_hold_min_ms < 150 || settings.ec11_hold_min_ms > 3000) {
     settings.ec11_hold_min_ms = kEc11HoldMinMs;
   }
   if (settings.ec11_hold_max_ms < settings.ec11_hold_min_ms ||
@@ -147,31 +206,40 @@ void Store::load() {
   if (settings.jog_step_ms < 200 || settings.jog_step_ms > 1000) {
     settings.jog_step_ms = 400;
   }
-  if (settings.jog_step_counts < 16 || settings.jog_step_counts > 512) {
-    settings.jog_step_counts = 64;
+  if (settings.switch_debounce_ms > 500) {
+    settings.switch_debounce_ms = 25;
   }
-  if (persist) {
-    persistSettings();
+  if (settings.display_timeout_ms > 0 &&
+      settings.display_timeout_ms < 10000) {
+    settings.display_timeout_ms = 300000;
   }
-  if (cal.format != 3) {
+  if (settings.door_pace > 100) {
+    settings.door_pace = 50;
+  }
+  if (cal.format != 3 && cal.format != 4 && cal.format != 5 && cal.format != 6) {
     cal = CalRecord{};
     clearTable(empty_table);
     clearTable(loaded_table);
   }
-  if (cal_bytes > 0 && cal_bytes <= offsetof(CalRecord, spring_windup_ok)) {
-    // Legacy stroke entry measured to the seated stop. The new scale uses the
-    // marker-to-marker distance; preserve markers, but require that measurement.
-    cal.stroke_ok = false;
-    markTablesStale();
+  if (cal.format < 6) {
+    cal.open_release_ok = cal.close_release_ok = false;
+    cal.open_release_offset = cal.close_release_offset = 0;
+    cal.format = 6;
   }
-  const int32_t spring_counts =
-      springTakeupCounts(cal.spring_windup_inches, derivedStepsPerInch());
-  if (cal.spring_windup_ok &&
-      (cal.spring_windup_duty != kSpringTakeupDuty ||
-       spring_counts < 0 || spring_counts != cal.spring_windup_counts)) {
-    cal.spring_windup_ok = false;
-    markTablesStale();
+  if (cal.table_empty_ok && empty_table.profile_tag != kLoadProfileTag)
+    cal.table_empty_stale = true;
+  if (cal.table_loaded_ok && loaded_table.profile_tag != kLoadProfileTag)
+    cal.table_loaded_stale = true;
+  drift = DriftRecord{};
+  if (nvs.getBytes("drift", &drift, sizeof(drift)) != sizeof(drift) ||
+      drift.version != 1 || drift.recent[0].size > 50 || drift.recent[1].size > 50 ||
+      drift.recent[0].next >= 50 || drift.recent[1].next >= 50) drift = DriftRecord{};
+  for (const auto& baseline : drift.baseline) {
+    if (baseline.n > 20 || !std::isfinite(baseline.mean) || !std::isfinite(baseline.m2) || baseline.m2 < 0) {
+      drift = DriftRecord{}; break;
+    }
   }
+  syncDriftGeometry();
   pending = settings;
 }
 
@@ -182,27 +250,20 @@ bool Store::saveSettings(const Settings& s) {
 }
 
 bool Store::persistSettings() {
-  esp_task_wdt_reset();
-  const bool ok =
-      nvs.putBytes("set", &settings, sizeof(settings)) == sizeof(settings);
-  esp_task_wdt_reset();
-  return ok;
+  return saveBlob("set", &settings, sizeof(settings), reject, sizeof(reject));
 }
 
 bool Store::saveCal(const CalRecord& c) {
   cal = c;
-  return nvs.putBytes("cal", &cal, sizeof(cal)) == sizeof(cal);
+  return saveBlob("cal", &cal, sizeof(cal), reject, sizeof(reject));
 }
 
 bool Store::saveTable(bool loaded, const LoadTable& t) {
-  if (loaded) {
-    loaded_table = t;
-    return nvs.putBytes("tload", &loaded_table, sizeof(loaded_table)) ==
-           sizeof(loaded_table);
-  }
-  empty_table = t;
-  return nvs.putBytes("tempty", &empty_table, sizeof(empty_table)) ==
-         sizeof(empty_table);
+  if (!saveBlob(loaded ? "tload" : "tempty", &t, sizeof(t), reject, sizeof(reject)))
+    return false;
+  if (loaded) loaded_table = t;
+  else empty_table = t;
+  return true;
 }
 
 bool Store::eraseTables() {
@@ -222,6 +283,8 @@ bool Store::eraseCal() {
   clearTable(empty_table);
   clearTable(loaded_table);
   nvs.remove("cal");
+  nvs.remove("drift");
+  drift = DriftRecord{}; drift_unsaved = 0;
   nvs.remove("tempty");
   nvs.remove("tload");
   return true;
@@ -234,9 +297,15 @@ bool Store::clearStaWifi() {
 }
 
 bool Store::factoryErase() {
-  nvs.clear();
+  if (!nvs.clear() || !nvs.putBool("migrated", true)) return false;
   settings = Settings{};
   pending = settings;
   eraseCal();
+  return true;
+}
+
+bool Store::saveDrift() {
+  if (!saveBlob("drift", &drift, sizeof(drift), reject, sizeof(reject))) return false;
+  drift_unsaved = 0;
   return true;
 }

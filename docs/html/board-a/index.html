@@ -131,7 +131,7 @@
     </div>
 
     <h2>1. Placement</h2>
-    <p>View with the display facing you. USB-C is on the left. The EC11 is on the right. Pin 12 of each header is nearest USB. Screw terminals are numbered <strong>T1–T12</strong> on the top edge and <strong>T13–T24</strong> on the bottom edge, left to right. The <strong>top</strong> edge starts at T1 (<code>3V</code>, <code>GND</code>, one NC, then PWM, DIR, limits, I²C). The <strong>bottom</strong> edge starts at T13 (<code>5V</code>, <code>GND</code>, five NC including T17–T19, then OPEN, LIM-L, ISENSE, HALL, 3V). The EC11 uses GPIO11–13 on the T-Display header directly; see <a href="EC11_Onboard_Wiring.md">EC11 on-board wiring</a>.</p>
+    <p>View with the display facing you. USB-C is on the left. The EC11 is on the right. Pin 12 of each header is nearest USB. Screw terminals are numbered <strong>T1–T12</strong> on the top edge and <strong>T13–T24</strong> on the bottom edge, left to right. The <strong>top</strong> edge starts at T1 (<code>3V</code>, <code>GND</code>, one NC, then PWM, DIR, limits, then the encoder pair). The silk on that pair still says SCL and SDA. Installed production uses those wires as UART to a Seeeduino XIAO next to the AS5600, not as I²C from the T-Display. The <strong>bottom</strong> edge starts at T13 (<code>5V</code>, <code>GND</code>, five NC including T17–T19, then OPEN, LIM-L, ISENSE, HALL, 3V). The EC11 uses GPIO11–13 on the T-Display header directly; see <a href="EC11_Onboard_Wiring.md">EC11 on-board wiring</a>.</p>
 
     <figure>
       <img src="Board_A_placement.svg" alt="Board A line-art: dual Perma-Proto, T-Display-S3, EC11, colored rails, and function labels on each header pin">
@@ -184,7 +184,7 @@
         <tr><th>Terminal</th><th>Label</th><th>GPIO / net</th><th>Attaches</th></tr>
       </thead>
       <tbody>
-        <tr><td><strong>T1</strong></td><td><strong>3V</strong></td><td><code>+3V3_TDISPLAY</code></td><td>SS49E VCC, AS5600 VCC (from module <strong>3V</strong>)</td></tr>
+        <tr><td><strong>T1</strong></td><td><strong>3V</strong></td><td><code>+3V3_TDISPLAY</code></td><td>SS49E VCC. The installed AS5600 is powered from the encoder-bridge 3.3&nbsp;V, not from this terminal.</td></tr>
         <tr><td><strong>T2</strong></td><td><strong>GND</strong></td><td><code>MCU_GND</code></td><td>Sensor, limit, and rocker returns</td></tr>
         <tr><td><strong>T3</strong></td><td><strong>GND</strong></td><td><code>MCU_GND</code></td><td>Sensor, limit, and rocker returns. Lands <strong>R6</strong> (PWM) and <strong>R7</strong> (DIR) 10&nbsp;kΩ pull-downs</td></tr>
         <tr><td><strong>T4</strong></td><td><strong>NC</strong></td><td>—</td><td>Module NC. Unassigned. May be jumpered to <code>MCU_GND</code>.</td></tr>
@@ -192,8 +192,8 @@
         <tr><td><strong>T6</strong></td><td><strong>DIR</strong></td><td>GPIO21</td><td>Board B U4 LED. On-board <strong>R7</strong> 10&nbsp;kΩ to T3 <code>MCU_GND</code></td></tr>
         <tr><td><strong>T7</strong></td><td><strong>LIM-U</strong></td><td>GPIO17</td><td>Upper NC limit to GND</td></tr>
         <tr><td><strong>T8</strong></td><td><strong>CLOSE</strong></td><td>GPIO18</td><td>Close rocker (active-low, paralleled pair)</td></tr>
-        <tr><td><strong>T9</strong></td><td><strong>SCL</strong></td><td>GPIO44</td><td>AS5600 SCL</td></tr>
-        <tr><td><strong>T10</strong></td><td><strong>SDA</strong></td><td>GPIO43</td><td>AS5600 SDA</td></tr>
+        <tr><td><strong>T9</strong></td><td><strong>SCL</strong></td><td>GPIO44 RX</td><td>Silk says SCL. Installed path: XIAO TX → T-Display RX, 38400 8N1. Direct AS5600 I²C on this pin is the legacy image only.</td></tr>
+        <tr><td><strong>T10</strong></td><td><strong>SDA</strong></td><td>GPIO43 TX</td><td>Silk says SDA. Installed path: T-Display TX → XIAO RX for bridge commands. The AS5600 I²C bus is local to the XIAO.</td></tr>
         <tr><td><strong>T11</strong></td><td><strong>GND</strong></td><td><code>MCU_GND</code></td><td>Sensor, limit, and rocker returns; Board B LED return</td></tr>
         <tr><td><strong>T12</strong></td><td><strong>GND</strong></td><td><code>MCU_GND</code></td><td>Sensor, limit, and rocker returns</td></tr>
       </tbody>
@@ -207,7 +207,7 @@
       <tbody>
         <tr><td><strong>T13</strong></td><td><strong>5V</strong></td><td><code>+5V_EARTH</code></td><td><strong>Power in.</strong> Mean Well HDR-15-5 #1 (+) → T-Display <strong>5V</strong></td></tr>
         <tr><td><strong>T14</strong></td><td><strong>GND</strong></td><td><code>MCU_GND</code></td><td><strong>Power in.</strong> Mean Well HDR-15-5 #1 (−) / earth-side return</td></tr>
-        <tr><td><strong>T15</strong></td><td><strong>NC</strong></td><td>—</td><td>Module NC. Unassigned.</td></tr>
+        <tr><td><strong>T15</strong></td><td><strong>NC</strong></td><td>+5V_EARTH (jumpered)</td><td>T-Display pin is NC. As built, this screw is tied to the earth-side 5&nbsp;V rail and feeds encoder-bridge J1. Do not power the XIAO from T1 or T24.</td></tr>
         <tr><td><strong>T16</strong></td><td><strong>NC</strong></td><td>—</td><td>Module NC. Unassigned.</td></tr>
         <tr><td><strong>T17</strong></td><td><strong>NC</strong></td><td>—</td><td>Unassigned. Same index as GPIO13; EC11 SW is on-board from the header (<a href="EC11_Onboard_Wiring.md">EC11 wiring</a>).</td></tr>
         <tr><td><strong>T18</strong></td><td><strong>NC</strong></td><td>—</td><td>Unassigned. Same index as GPIO12; EC11 DT is on-board from the header.</td></tr>
@@ -216,7 +216,7 @@
         <tr><td><strong>T21</strong></td><td><strong>LIM-L</strong></td><td>GPIO3</td><td>Lower NC limit to GND</td></tr>
         <tr><td><strong>T22</strong></td><td><strong>ISENSE</strong></td><td>GPIO2</td><td>ACS712-05B OUT after 10 kΩ/20 kΩ (≤ 3.3 V)</td></tr>
         <tr><td><strong>T23</strong></td><td><strong>HALL</strong></td><td>GPIO1</td><td>SS49E OUT</td></tr>
-        <tr><td><strong>T24</strong></td><td><strong>3V</strong></td><td><code>+3V3_TDISPLAY</code></td><td>SS49E VCC, AS5600 VCC (from module <strong>3V</strong>)</td></tr>
+        <tr><td><strong>T24</strong></td><td><strong>3V</strong></td><td><code>+3V3_TDISPLAY</code></td><td>SS49E VCC. Same 3.3&nbsp;V rail as T1. Not the AS5600 supply on the installed unit.</td></tr>
       </tbody>
     </table>
     <h3>EC11 (on-board)</h3>
@@ -251,6 +251,24 @@
       <strong>T6</strong> (<code>DIR</code>), and a <code>MCU_GND</code> terminal
       (for example <strong>T11</strong> or <strong>T14</strong>). LED resistors stay
       on Board B.</p>
+
+    <h3>Encoder bridge</h3>
+    <p>The installed shaft encoder is a Seeeduino XIAO SAMD21 next to the AS5600.
+      The XIAO reads the sensor on a short I²C bus and sends samples to the
+      T-Display at 38400 8N1. Do not connect XIAO USB and the field 5&nbsp;V at
+      the same time.</p>
+    <table>
+      <thead>
+        <tr><th>Board A</th><th>Bridge</th><th>Role</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>T9 GPIO44 RX</td><td>J3 ← XIAO D6 TX</td><td>Position stream</td></tr>
+        <tr><td>T10 GPIO43 TX</td><td>J4 → XIAO D7 RX</td><td>Bridge commands</td></tr>
+        <tr><td>T14 GND</td><td>J2</td><td>Common return</td></tr>
+        <tr><td>T15 +5V</td><td>J1 → series Schottky → XIAO VBUS</td><td>Bridge supply</td></tr>
+        <tr><td>—</td><td>J5 3V3, J6 GND, J7 SDA, J8 SCL</td><td>Local AS5600 harness. VCC is XIAO 3.3&nbsp;V.</td></tr>
+      </tbody>
+    </table>
 
     <h2>4. As-built photo</h2>
     <p>Line art is the labeled figure. The photo shows the unit that was built.</p>

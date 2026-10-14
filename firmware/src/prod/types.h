@@ -2,11 +2,14 @@
 
 #include <Arduino.h>
 
+#include "config.h"
 #include "ec11_calibration.h"
+#include "pace.h"
 
 constexpr int kBinCount = 81;
 constexpr int kHistLen = 40;
 constexpr uint8_t kMenuVisible = 6;
+constexpr uint8_t kMenuCapacity = 16;
 constexpr int kMenuRowPx = 16;
 constexpr uint8_t kPanelPowerPin = 15;
 constexpr uint8_t kBacklightPin = 38;
@@ -35,6 +38,7 @@ enum class Screen : uint8_t {
   DiagEc11,
   DiagNetwork,
   DiagCalStatus,
+  DiagReference,
   CalMenu,
   CalPathClear,
   CalCurrentZero,
@@ -48,6 +52,9 @@ enum class Screen : uint8_t {
   CalSpringTakeup,
   CalLearnEmpty,
   CalLearnLoaded,
+  CalDrift,
+  CalDriftRun,
+  CalDriftStats,
   CalReview,
   SetMenu,
   SetMotion,
@@ -64,6 +71,7 @@ enum class Screen : uint8_t {
   SetBlocked,
   SetWifiCleared,
   Docs,
+  ReferenceConfirm,
 };
 
 enum class DoorPhase : uint8_t {
@@ -97,6 +105,7 @@ enum class FaultId : uint8_t {
   ReSyncDrift,
   CurrentDecayTimeout,
   MoveTimeout,
+  SeatingBlocked,
 };
 
 enum class Travel : uint8_t { Open, Close };
@@ -145,16 +154,19 @@ struct LoadTable {
   LoadBin close[kBinCount];
   LoadBin open[kBinCount];
   uint8_t runs = 0;
+  // Occupies existing tail padding; legacy tables have no supported tag.
+  uint16_t profile_tag = 0;
 };
+constexpr uint16_t kLoadProfileTag = 0x4c31; // shared marker approach profile v1
 
 struct Settings {
   uint16_t pwm_min_duty = 64;
   uint16_t pwm_max_duty = 512;
-  uint16_t pwm_creep_duty = 96;
+  uint16_t pwm_creep_duty = 153;  // ~15% of 10-bit full scale; installed-load creep.
   uint16_t pwm_jog_duty = 96;
   uint32_t move_accel_ms = 3000;
   uint32_t move_decel_ms = 3000;
-  uint32_t move_cruise_ms = 6000;
+  uint32_t move_cruise_ms = 6000; // Legacy ABI slot; distance profile has no cruise timer.
   uint32_t pwm_blank_before_dir_ms = 100;
   uint32_t pwm_blank_after_dir_ms = 100;
   uint32_t relay_settle_ms = 25;
@@ -164,7 +176,7 @@ struct Settings {
   uint32_t jog_step_ms = 400;
   uint32_t obstruction_inrush_skip_ms = 400;
   uint32_t current_decay_timeout_ms = 2000;
-  uint32_t move_timeout_ms = 30000;
+  uint32_t move_timeout_ms = 60000;
   int32_t travel_cap_counts = 220;
   int32_t as5600_resync_drift_counts = 80;
   int32_t as5600_min_progress_counts = 8;
@@ -174,7 +186,7 @@ struct Settings {
   int32_t open_limit_to_open = 160;
   float stroke_inches = 0;
   float snug_amps = 1.80f;
-  float hall_deviation_fraction = 0.10f;
+  float hall_deviation_fraction = 0.10f; // Unused legacy ABI slot; retain record offsets.
   bool direction_invert = false;
   bool trigger_absent_opens = true;
   uint16_t bottle_key_absent_adc = 0;
@@ -189,10 +201,13 @@ struct Settings {
   // Append-only: a mid-struct field shifts NVS and corrupts later keys
   // (hold time, Wi-Fi).
   int32_t jog_step_counts = 64;
+  uint8_t door_pace = 50;
+  // Append aligned field beyond the old Settings layout; old records default OFF.
+  uint32_t networking_disabled = 1;
 };
 
 struct CalRecord {
-  uint8_t format = 3;
+  uint8_t format = 6;
   bool current_zero_ok = false;
   bool jitter_ok = false;
   bool bottle_key_ok = false;
@@ -215,15 +230,20 @@ struct CalRecord {
   int32_t steps_per_inch = 0;
   int32_t drift_open = 0;
   int32_t drift_close = 0;
+  // Historical table profile metadata; not read by the current controller.
   uint16_t profile_cruise = 512;
   uint32_t profile_accel = 3000;
-  uint32_t profile_cruise_ms = 6000;
+  uint32_t profile_cruise_ms = 6000; // Legacy metadata only.
   uint32_t profile_decel = 3000;
-  // Append-only extension: older calibration blobs retain their existing fields.
   bool spring_windup_ok = false;
-  float spring_windup_inches = 0;
+  float spring_windup_inches = 0.5f;
   int32_t spring_windup_counts = 0;
-  uint16_t spring_windup_duty = 0;
+  uint16_t spring_windup_duty = kSpringWindupDuty; // Historical measurement metadata.
+  // Appended in v6; signed offsets from each endpoint's engagement edge.
+  int32_t open_release_offset = 0;
+  int32_t close_release_offset = 0;
+  bool open_release_ok = false;
+  bool close_release_ok = false;
 };
 
 struct View {
@@ -277,7 +297,7 @@ struct View {
     char value[28];
     uint8_t pip;
     bool sel;
-  } items[14];
+  } items[kMenuCapacity];
   uint8_t nitems = 0;
 
   char pin_parts[80] = "";
@@ -307,12 +327,19 @@ struct View {
   uint8_t spark = 0;
   uint8_t bridge_graph = 0;  // 0=none, 1=ping RTT, 2=snap mag, 3=raw delta
   bool show_qr = false;
+
+  bool show_pace_graph = false;
+  uint8_t pace_n = 0;
+  uint8_t pace_x[kPaceGraphN] = {};
+  uint8_t pace_y[kPaceGraphN] = {};
 };
 
 inline const char* faultName(FaultId id) {
   switch (id) {
     case FaultId::None:
       return "none";
+    case FaultId::SeatingBlocked:
+      return "SEATING BLOCKED";
     case FaultId::HardOvercurrent:
       return "HARD OVERCURRENT";
     case FaultId::LearnedObstructionClose:
