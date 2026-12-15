@@ -10,13 +10,13 @@ class MotionTraceUsb {
  public:
   template<class SerialPort>
   void poll(SerialPort& port, MotionTrace& trace, bool moving, const char* build,
-            const char* last_obstruction = "") {
+            const char* last_obstruction = "", const char* hint = "", int hall_adc = -1, uint32_t hall_samples = 0) {
     for (unsigned budget=0; budget<32 && port.available(); ++budget) {
       const char c = char(port.read());
       if (c=='\r') continue;
       if (c=='\n') {
         input_[input_n_]=0;
-        if (!overflow_) command(trace, moving, build);
+        if (!overflow_) command(trace, moving, build, hint, hall_adc, hall_samples);
         input_n_=0; overflow_=false;
       } else if (input_n_ < sizeof(input_)-1) input_[input_n_++]=c;
       else overflow_=true;
@@ -53,13 +53,13 @@ class MotionTraceUsb {
   }
  private:
   void queue(const char* s) { snprintf(tx_,sizeof(tx_),"%s",s); tx_n_=strlen(tx_); tx_at_=0; }
-  void command(MotionTrace& trace,bool moving,const char* build) {
+  void command(MotionTrace& trace,bool moving,const char* build,const char* hint,int hall_adc,uint32_t hall_samples) {
     if (tx_n_ || stage_) return; // Retry commands after pending output.
     if (!strcmp(input_,"trace arm")) {
       if (moving || trace.state()==MotionTrace::State::Recording) queue("# TRACE ERROR motor or recording busy\n");
       else { trace.arm(); auto_dump_=true; queue("# TRACE ARMED next move; automatic USB dump after stop\n"); }
     } else if (!strcmp(input_,"trace status")) {
-      snprintf(tx_,sizeof(tx_),"# TRACE STATUS %s samples=%u build=%s\n",trace.label(),unsigned(trace.size()),build);
+      snprintf(tx_,sizeof(tx_),"# TRACE STATUS %s samples=%u build=%s hint=%s hall_adc=%d hall_samples=%lu\n",trace.label(),unsigned(trace.size()),build,hint,hall_adc,(unsigned long)hall_samples);
       tx_n_=strlen(tx_);
     } else if (!strcmp(input_,"trace dump")) {
       if (moving || trace.state()!=MotionTrace::State::Frozen) queue("# TRACE ERROR wait for stopped frozen capture\n");

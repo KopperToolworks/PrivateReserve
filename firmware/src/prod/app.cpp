@@ -24,6 +24,9 @@ constexpr uint32_t kSeatedAfterMarkerMs = 2500;
 constexpr float kSeatedDecayAmps = 0.15f;
 constexpr int32_t kMarkerBackoffCounts = 1600;
 constexpr int32_t kMarkerClearanceCounts = 40;
+constexpr int32_t kKeyBumpSpread = 40;
+constexpr int32_t kKeyBumpMinDev = 50;
+constexpr uint8_t kKeyBumpSamples = 10;  // 20 ms readings held still
 
 bool isJogScreen(Screen s) {
   return s == Screen::DiagJog || s == Screen::DiagJogCounts ||
@@ -171,6 +174,8 @@ void App::revertRecentTurn() {
 }
 
 void App::go(Screen s) {
+  const bool enter_key_diag =
+      s == Screen::DiagBottleKey && screen_ != Screen::DiagBottleKey;
   if (screen_ == Screen::DiagReference && s != screen_) door.cancel();
   if (screen_ == Screen::CalSeated && s != Screen::CalSeated) {
     door.cancel();
@@ -199,6 +204,9 @@ void App::go(Screen s) {
   }
   clearDiagInject();
   screen_ = s;
+  if (enter_key_diag) {
+    resetKeyLog();
+  }
   cursor_ = 0;
   scroll_ = 0;
   confirm_hits_ = 0;
@@ -455,6 +463,7 @@ void App::startStage(Screen s) {
   probe_spread_ = 0;
   probe_phase_ = ProbePhase::Idle;
   key_capture_ = 0;
+  resetKeyBump();
   learn_run_ = 0;
   stage_t0_ = millis();
   jitter_min_ = door.position();
@@ -624,7 +633,7 @@ void App::onTurn(int32_t n) {
       wrap(12);
       break;
     case Screen::SetMenu:
-      wrap(7);
+      wrap(8);
       break;
     case Screen::SetMotion:
       wrap(6);
@@ -645,7 +654,7 @@ void App::onTurn(int32_t n) {
       wrap(5);
       break;
     case Screen::SetReview:
-      wrap(4);
+      wrap(1);
       break;
     default:
       break;
@@ -837,7 +846,10 @@ void App::saveSettings() {
       store.pending.pwm_max_duty != store.settings.pwm_max_duty ||
       store.pending.move_accel_ms != store.settings.move_accel_ms ||
       store.pending.move_decel_ms != store.settings.move_decel_ms;
+  const bool polarity_changed = store.pending.trigger_absent_opens !=
+                                store.settings.trigger_absent_opens;
   store.saveSettings(store.pending);
+  if (polarity_changed && key_) last_key_ = key_->state();
   if (profile_changed) {
     store.markTablesStale();
     store.saveCal(store.cal);
@@ -1298,9 +1310,9 @@ void App::onPress() {
       static const Screen kSet[] = {
           Screen::SetMotion,       Screen::SetTravel, Screen::SetObstruction,
           Screen::SetTriggers,     Screen::SetDisplay, Screen::SetNetwork,
-          Screen::SetService};
-      if (cursor_ == 6) {
-        go(Screen::SetService);
+          Screen::SetService,      Screen::SetReview};
+      if (cursor_ == 7 && door.running()) {
+        go(Screen::SetBlocked);
       } else {
         go(kSet[cursor_]);
       }
@@ -2053,6 +2065,7 @@ void App::clearDiagInject() {
   last_open_rocker_ = open_rocker;
   last_close_rocker_ = close_rocker;
   key_capture_ = 0;
+  resetKeyBump();
 }
 
 void App::pulseRocker(bool open) {
@@ -2076,17 +2089,89 @@ void App::pulseKey() {
                  : BottleKeySensor::State::Present;
 }
 
+void App::resetKeyBump() {
+  key_bump_fill_ = 0;
+  key_bump_n_ = 0;
+  key_bump_ready_ = false;
+  key_bump_level_ = 0;
+  calNote[0] = 0;
+}
+
+void App::watchKeyBump() {
+  if (screen_ != Screen::CalBottleKey || key_capture_ != 1) {
+    return;
+  }
+  const int32_t adc = key_->rawAdc();
+  key_bump_[key_bump_fill_] = static_cast<uint16_t>(adc);
+  key_bump_fill_ = static_cast<uint8_t>((key_bump_fill_ + 1) % kKeyBumpSamples);
+  if (key_bump_n_ < kKeyBumpSamples) {
+    key_bump_n_++;
+  }
+  if (key_bump_n_ < kKeyBumpSamples) {
+    return;
+  }
+  int32_t lo = 4095;
+  int32_t hi = 0;
+  int32_t sum = 0;
+  for (uint8_t i = 0; i < kKeyBumpSamples; ++i) {
+    const int32_t s = key_bump_[i];
+    if (s < lo) {
+      lo = s;
+    }
+    if (s > hi) {
+      hi = s;
+    }
+    sum += s;
+  }
+  if (hi - lo > kKeyBumpSpread) {
+    return;
+  }
+  const int32_t mean = sum / kKeyBumpSamples;
+  const int32_t rest = key_->absentLevel();
+  const int32_t dev = mean > rest ? mean - rest : rest - mean;
+  if (dev <= kKeyBumpMinDev) {
+    return;
+  }
+  key_bump_level_ = static_cast<uint16_t>(mean);
+  key_bump_ready_ = true;
+  calNote[0] = 0;
+}
+
 void App::recaptureKey() {
   if (key_capture_ == 0) {
     key_->captureAbsent();
     key_capture_ = 1;
+    resetKeyBump();
+    calNote[0] = 0;
+    return;
+  }
+  if (screen_ == Screen::CalBottleKey) {
+    uint16_t level = 0;
+    bool have = false;
+    if (key_bump_ready_) {
+      level = key_bump_level_;
+      have = true;
+    } else {
+      const int adc = key_->rawAdc();
+      const int rest = key_->absentLevel();
+      const int dev = adc > rest ? adc - rest : rest - adc;
+      if (dev > kKeyBumpMinDev) {
+        level = static_cast<uint16_t>(adc);
+        have = true;
+      }
+    }
+    if (!have) {
+      copy(calNote, sizeof(calNote), "hold magnet, then PRESS");
+      return;
+    }
+    key_->acceptPresent(level);
   } else {
     key_->capturePresent();
-    store.settings.bottle_key_absent_adc = key_->absentLevel();
-    store.settings.bottle_key_present_adc = key_->presentLevel();
-    store.cal.bottle_key_ok = true;
-    key_capture_ = 0;
   }
+  store.settings.bottle_key_absent_adc = key_->absentLevel();
+  store.settings.bottle_key_present_adc = key_->presentLevel();
+  store.cal.bottle_key_ok = true;
+  key_capture_ = 0;
 }
 
 BottleKeySensor::State App::effectiveKey() const {
@@ -2096,7 +2181,34 @@ BottleKeySensor::State App::effectiveKey() const {
   return key_->state();
 }
 
+void App::noteKeyEdge() {
+  if (!key_ || screen_ != Screen::DiagBottleKey) {
+    return;
+  }
+  const BottleKeySensor::State ks = effectiveKey();
+  if (ks == BottleKeySensor::State::Unknown || ks == last_key_ ||
+      last_key_ == BottleKeySensor::State::Unknown) {
+    return;
+  }
+  KeyLogEntry& e = key_log_[key_log_head_];
+  e.ms = millis();
+  e.adc = key_->rawAdc();
+  e.state = ks;
+  e.sim = sim_key_on_;
+  key_log_head_ = static_cast<uint8_t>((key_log_head_ + 1) % kKeyLogLen);
+  if (key_log_n_ < kKeyLogLen) {
+    key_log_n_++;
+  }
+  last_key_edge_ms = e.ms;
+}
+
+void App::resetKeyLog() {
+  key_log_n_ = 0;
+  key_log_head_ = 0;
+}
+
 void App::pollTriggers() {
+  noteKeyEdge();
   const bool open_edge = open_rocker && !last_open_rocker_;
   const bool close_edge = close_rocker && !last_close_rocker_;
   last_open_rocker_ = open_rocker;
@@ -2137,7 +2249,8 @@ void App::pollTriggers() {
   const BottleKeySensor::State ks = effectiveKey();
   bool key_open = false;
   bool key_close = false;
-  if (ks != last_key_ && ks != BottleKeySensor::State::Unknown) {
+  if (ks != last_key_ && ks != BottleKeySensor::State::Unknown &&
+      screen_ != Screen::DiagBottleKey) {
     last_key_edge_ms = millis();
     const bool present = ks == BottleKeySensor::State::Present;
     const bool absent_opens = store.settings.trigger_absent_opens;
@@ -2332,6 +2445,11 @@ void App::update() {
   }
   if (now - last_ctrl_ms_ >= kControlLoopMs) {
     last_ctrl_ms_ = now;
+    const uint32_t samples_before_key = key_->sampleCount();
+    key_->update();
+    if (key_->sampleCount() != samples_before_key) {
+      watchKeyBump();
+    }
     pollTriggers();
     updateCal();
     maybeBlank(now);
@@ -2818,6 +2936,7 @@ int32_t App::driftSuggestion() const {
 }
 
 void App::beginDrift() {
+  door.setDriftVerification(false);
   drift_active_ = drift_ready_ = false; drift_runs_ = 0;
   drift_candidate_[0] = DriftSummary{}; drift_candidate_[1] = DriftSummary{};
   store.syncDriftGeometry();
@@ -2834,6 +2953,7 @@ void App::beginDrift() {
   drift_dir_ = door.openMark() ? Travel::Close : Travel::Open;
   drift_seen_ = store.drift.completed;
   drift_reject_seen_ = store.drift.rejected;
+  door.setDriftVerification(true);
   drift_active_ = drift_wait_ = true;
   drift_pause_ = millis() - 10000u;
   copy(calNote, sizeof(calNote), "normal motion; 10 s rests; PRESS stops");
@@ -2874,6 +2994,7 @@ void App::updateDrift() {
     ++drift_runs_;
   }
   if (drift_runs_ == 20) {
+    door.setDriftVerification(false);
     drift_active_ = false; drift_ready_ = true;
     copy(calNote, sizeof(calNote), "PRESS saves baseline; window unchanged"); return;
   }

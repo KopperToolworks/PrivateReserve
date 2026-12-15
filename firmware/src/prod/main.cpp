@@ -147,7 +147,8 @@ void loop() {
   }
 
   app.update();
-  traceUsb.poll(Serial, motionTrace, door.running(), kFwBuildStamp, door.obstructionDetail());
+  traceUsb.poll(Serial, motionTrace, door.running(), kFwBuildStamp, door.obstructionDetail(), door.lastHint(),
+                bottle_key.rawAdc(), bottle_key.sampleCount());
 
   const uint32_t now = millis();
   if (now - last_frame_ms >= 100) {

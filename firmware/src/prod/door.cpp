@@ -238,6 +238,7 @@ void Door::setPhase(DoorPhase p) {
 }
 
 void Door::latch(FaultId id) {
+  drift_verification_ = false;
   // A healthy normal-motion/recovery stall is operator attention. Deliberate
   // calibration and diagnostic stalls must not be acknowledged by a rocker.
   operator_stall_ = id == FaultId::MotionStall && magnetOk() && trusted_ &&
@@ -468,6 +469,11 @@ void Door::startMove(Travel dir, bool reverse) {
     reversed_this_chain_ = false;
     resync_done_ = false;
     move_t0_ = millis();
+  } else {
+    // A commanded turnaround is not a straight marker approach. The arrival
+    // may still correct position, but it must not raise RE-SYNC DRIFT.
+    reversed_this_chain_ = true;
+    resync_done_ = false;
   }
   enterBlank(dir);
 }
@@ -785,6 +791,7 @@ void Door::cancel() {
 }
 
 void Door::stopMotionKeepK1() {
+  drift_verification_ = false;
   recovery_ = false;
   rejectDrift(FaultId::None);
   reference_stage_ = 0;
@@ -1134,7 +1141,7 @@ int64_t Door::seatedTarget() const {
   return edge + store.settings.close_limit_to_seated;
 }
 
-bool Door::atCalibratedSeat() const {
+bool Door::inCalibratedSeatingRange() const {
   const auto& c = store.cal;
   if (!trusted_ || !resync_done_ || dir_ != Travel::Close ||
       (phase_ != DoorPhase::CreepClose && phase_ != DoorPhase::Snug) ||
@@ -1145,11 +1152,12 @@ bool Door::atCalibratedSeat() const {
   const int64_t seat = int64_t(c.seated_counts) * sign;
   const int64_t pos = int64_t(position()) * sign;
   if (!edge || seat <= edge || seat > edge + store.settings.travel_cap_counts) return false;
-  // Never let the tolerance cover most of the marker-to-seat distance.
+  // Seating resistance is expected throughout the short post-marker range.
+  // Keep only the upper overshoot allowance narrow and bounded by travel cap.
   const int64_t tolerance = std::min<int64_t>(std::max<int32_t>(8,
       store.settings.marker_probe_tolerance_counts), std::max<int64_t>(1, (seat - edge) / 4));
-  return pos > edge && pos <= edge + store.settings.travel_cap_counts &&
-      std::abs(pos - seat) <= tolerance;
+  return !recovery_ && pos >= edge &&
+      pos <= std::min(edge + store.settings.travel_cap_counts, seat + tolerance);
 }
 
 void Door::checkStall(uint32_t now) {
@@ -1168,18 +1176,27 @@ void Door::checkStall(uint32_t now) {
   }
   // Calibration/reference creep has its own settling/candidate timing.
   const uint32_t stall_window = phase_ == DoorPhase::Calibrating
-      ? kCalibrationMotionWatchdogMs : kMotionWatchdogMs;
+      ? kCalibrationMotionWatchdogMs
+      : (!recovery_ && !referencing() && !runToLimitActive() &&
+         (phase_ == DoorPhase::RampUp || phase_ == DoorPhase::Cruise ||
+          phase_ == DoorPhase::RampDown || inCreepOrSnug()))
+          ? kNormalMotionWatchdogMs : kMotionWatchdogMs;
   if (now - stall_t_ >= stall_window) {
-    if (!recovery_ && atCalibratedSeat()) {
+    if (!recovery_ && inCalibratedSeatingRange()) {
       applyDuty(0);
       setPhase(DoorPhase::Idle);
       reversed_this_chain_ = false;
-      snprintf(hint_, sizeof(hint_), "seated: encoder stopped near target");
+      snprintf(hint_, sizeof(hint_), "seated: stopped after close marker");
       return;
     }
     if (recovery_ || (!referencing() && !runToLimitActive() &&
         (phase_ == DoorPhase::RampUp || phase_ == DoorPhase::Cruise ||
-         phase_ == DoorPhase::RampDown || inCreepOrSnug()))) handleObstruction(false);
+         phase_ == DoorPhase::RampDown || inCreepOrSnug()))) {
+      char reason[64];
+      snprintf(reason, sizeof(reason), "stall %lums seat=%ld", (unsigned long)(now-stall_t_),
+               long(store.cal.seated_counts));
+      handleObstruction(false, reason);
+    }
     else latch(FaultId::MotionStall);
   }
 }
@@ -1273,6 +1290,21 @@ void Door::handleObstruction(bool current, const char* reason) {
            away == Travel::Open ? "OPEN" : "CLOSE");
 }
 
+int32_t Door::driftVerificationExtra() const {
+  return drift_verification_ ? static_cast<int32_t>(
+      std::min<int64_t>(512, std::abs(int64_t(store.cal.close_edge_counts)) / 20)) : 0;
+}
+
+int32_t Door::effectiveTravelCap() const {
+  return static_cast<int32_t>(std::min<int64_t>(INT32_MAX,
+      int64_t(std::max<int32_t>(0, store.settings.travel_cap_counts)) + driftVerificationExtra()));
+}
+
+int32_t Door::effectiveDriftLimit() const {
+  return static_cast<int32_t>(std::min<int64_t>(INT32_MAX,
+      int64_t(std::max<int32_t>(0, store.settings.as5600_resync_drift_counts)) + driftVerificationExtra()));
+}
+
 bool Door::updateRecovery(uint32_t now) {
   if (!recovery_) return false;
   const int sign = store.cal.close_edge_counts > 0 ? 1 : -1;
@@ -1282,9 +1314,16 @@ bool Door::updateRecovery(uint32_t now) {
   }
   const int64_t distance = (int64_t(counts_) - recovery_start_) * sign *
       (recovery_direction_ == Travel::Close ? 1 : -1);
-  if ((!waiting && distance < -std::max<int32_t>(8, store.settings.marker_probe_tolerance_counts)) ||
-      std::abs(distance) > std::abs(int64_t(store.cal.close_edge_counts)) + store.settings.travel_cap_counts) {
-    latch(FaultId::TravelLimitExceeded); return true;
+  const int64_t bound = std::abs(int64_t(store.cal.close_edge_counts)) + effectiveTravelCap();
+  if (!waiting && distance < -std::max<int32_t>(8, store.settings.marker_probe_tolerance_counts)) {
+    latch(FaultId::TravelLimitExceeded);
+    snprintf(hint_, sizeof(hint_), "recovery wrong way %ld counts", long(distance));
+    return true;
+  }
+  if (std::abs(distance) > bound) {
+    latch(FaultId::TravelLimitExceeded);
+    snprintf(hint_, sizeof(hint_), "recovery travel %ld / %ld", long(std::abs(distance)), long(bound));
+    return true;
   }
   if (now - recovery_ms_ >= store.settings.move_timeout_ms) {
     latch(FaultId::MoveTimeout); return true;
@@ -1309,11 +1348,14 @@ void Door::checkTravelCap() {
   if (!trusted_ || !store.cal.open_marker_ok || !store.cal.close_marker_ok) {
     return;
   }
+  const int32_t cap = effectiveTravelCap();
   if (travelLimitExceeded(position(), store.cal.close_edge_counts,
-                          store.settings.travel_cap_counts,
+                          cap,
                           dir_ == Travel::Open,
                           phase_ == DoorPhase::Calibrating)) {
     latch(FaultId::TravelLimitExceeded);
+    snprintf(hint_, sizeof(hint_), "%s travel pos=%ld cap=%ld",
+             dir_ == Travel::Open ? "OPEN" : "CLOSE", long(position()), long(cap));
   }
 }
 
@@ -1457,14 +1499,19 @@ void Door::advance(uint32_t now, uint32_t dt) {
       applyDuty(std::min<uint16_t>(153, s.pwm_creep_duty));
       pwm_on_ms_ += dt;
       if (trusted_ && int64_t(position()) * (store.cal.close_edge_counts > 0 ? 1 : -1) >= seatedTarget()) {
-        if (atCalibratedSeat()) { applyDuty(0); setPhase(DoorPhase::Idle); }
-        else handleObstruction(false);
+        if (inCalibratedSeatingRange()) { applyDuty(0); setPhase(DoorPhase::Idle); }
+        else {
+          char reason[64];
+          snprintf(reason, sizeof(reason), "seat position target=%ld saved=%ld",
+                   long(seatedTarget()), long(store.cal.seated_counts));
+          handleObstruction(false, reason);
+        }
         break;
       }
       if (std::fabs(amps_) >= s.snug_amps) {
         if (!env_hold_) { env_hold_ = true; env_t_ = now; }
         else if (now - env_t_ >= kOvercurrentHoldMs) {
-          if (atCalibratedSeat()) { applyDuty(0); setPhase(DoorPhase::Idle); }
+          if (inCalibratedSeatingRange()) { applyDuty(0); setPhase(DoorPhase::Idle); }
           else handleObstruction(true);
         }
       } else env_hold_ = false;
@@ -1744,10 +1791,11 @@ void Door::update() {
           store.cal.drift_open = drift;
           drift_error_ = drift;
           drift_arrived_ = drift_motion_ && drift_released_;
-          if (std::abs(drift) > store.settings.as5600_resync_drift_counts) {
+          const int32_t allowed = effectiveDriftLimit();
+          if (std::abs(int64_t(drift)) > allowed && !reversed_this_chain_) {
             latch(FaultId::ReSyncDrift);
             snprintf(hint_, sizeof(hint_), "drift %ld / allowed %ld counts", long(drift),
-                     long(store.settings.as5600_resync_drift_counts));
+                     long(allowed));
             return;
           }
           origin_ = counts_;
@@ -1760,10 +1808,11 @@ void Door::update() {
           store.cal.drift_close = drift;
           drift_error_ = drift;
           drift_arrived_ = drift_motion_ && drift_released_;
-          if (std::abs(drift) > store.settings.as5600_resync_drift_counts) {
+          const int32_t allowed = effectiveDriftLimit();
+          if (std::abs(int64_t(drift)) > allowed && !reversed_this_chain_) {
             latch(FaultId::ReSyncDrift);
             snprintf(hint_, sizeof(hint_), "drift %ld / allowed %ld counts", long(drift),
-                     long(store.settings.as5600_resync_drift_counts));
+                     long(allowed));
             return;
           }
           origin_ = counts_ - store.cal.close_edge_counts;

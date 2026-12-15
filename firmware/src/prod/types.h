@@ -325,6 +325,12 @@ struct View {
   uint8_t graph = 0;
   uint8_t live_bin = 0;
   uint8_t spark = 0;
+  bool show_hall_graph = false;
+  uint8_t hall_marks = 0;  // 0 none, 1 rest line, 2 rest and enter band
+  uint16_t hall_rest = 0;
+  uint16_t hall_enter = 0;
+  bool hall_bump = false;
+  uint16_t hall_bump_adc = 0;
   uint8_t bridge_graph = 0;  // 0=none, 1=ping RTT, 2=snap mag, 3=raw delta
   bool show_qr = false;
 

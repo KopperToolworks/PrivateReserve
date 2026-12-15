@@ -77,11 +77,15 @@ class App {
   void pollMomentary(bool down, bool& last, uint32_t& edge_ms,
                      uint32_t& down_ms, bool& hold_sent, bool revert_turn);
   void pollTriggers();
+  void noteKeyEdge();
+  void resetKeyLog();
   bool rocker_retry_pending_ = false;
   void clearDiagInject();
   void pulseRocker(bool open);
   void pulseKey();
   void recaptureKey();
+  void resetKeyBump();
+  void watchKeyBump();
   BottleKeySensor::State effectiveKey() const;
   void onTurn(int32_t n);
   void noteMenuTurn(Screen s0, uint8_t c0);
@@ -221,6 +225,21 @@ class App {
   int32_t seated_candidate_counts_ = 0;
   int32_t seated_best_position_ = 0;
   uint8_t key_capture_ = 0;
+  struct KeyLogEntry {
+    uint32_t ms = 0;
+    uint16_t adc = 0;
+    BottleKeySensor::State state = BottleKeySensor::State::Unknown;
+    bool sim = false;
+  };
+  static constexpr uint8_t kKeyLogLen = 6;
+  KeyLogEntry key_log_[kKeyLogLen] = {};
+  uint8_t key_log_n_ = 0;
+  uint8_t key_log_head_ = 0;
+  uint8_t key_bump_fill_ = 0;
+  uint8_t key_bump_n_ = 0;
+  bool key_bump_ready_ = false;
+  uint16_t key_bump_level_ = 0;
+  uint16_t key_bump_[10] = {};
   uint8_t learn_run_ = 0;
   Travel learn_dir_ = Travel::Close;
   bool spring_pulse_running_ = false;

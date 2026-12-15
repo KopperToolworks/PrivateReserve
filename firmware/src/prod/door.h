@@ -66,6 +66,12 @@ class Door {
   uint32_t pwmOnMs() const { return pwm_on_ms_; }
   int32_t unwrapDelta() const { return last_delta_; }
   const char* lastHint() const { return hint_; }
+  // Drift verification only: bounded RAM allowance, never a saved setting.
+  void setDriftVerification(bool enabled) { drift_verification_ = enabled; }
+  bool driftVerification() const { return drift_verification_; }
+  int32_t driftVerificationExtra() const;
+  int32_t effectiveTravelCap() const;
+  int32_t effectiveDriftLimit() const;
 
   // Saved marker geometry is persistent; a freshly observed edge restores RAM position.
   void inhibitBootReference() { boot_reference_pending_ = false; }
@@ -106,6 +112,7 @@ class Door {
   void pollEncoder();
 
  private:
+  bool drift_verification_ = false;
   void updateReference(uint32_t now);
   void rejectDrift(FaultId fault);
   bool drift_motion_ = false, drift_release_wait_ = false, drift_released_ = false;
@@ -140,7 +147,7 @@ class Door {
   uint32_t recovery_ms_ = 0, seating_ms_ = 0;
   char obstruction_detail_[112] = "";
   int64_t seatedTarget() const;
-  bool atCalibratedSeat() const;
+  bool inCalibratedSeatingRange() const;
   void checkTravelCap();
   void advance(uint32_t now, uint32_t dt);
   bool sensorFreeJog() const;

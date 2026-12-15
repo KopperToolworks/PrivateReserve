@@ -116,6 +116,129 @@ void drawAmpStrip(Arduino_GFX* g, int y, float amps, uint16_t textc,
   g->fillCircle(px, py, 2, accent);
 }
 
+// Recent bottle-key ADC. Autoscales to the trace, and to the rest level
+// (and the enter band, when marks > 1) so those lines stay on screen.
+void drawHallTrace(Arduino_GFX* g, int y, uint8_t marks, uint16_t rest,
+                   uint16_t enter, uint16_t dim, uint16_t accent,
+                   uint16_t panel, uint16_t line, uint16_t move, bool bump,
+                   uint16_t bump_adc, uint16_t held) {
+  const int gx0 = 6;
+  const int gx1 = 314;
+  const int gy0 = y;
+  const int gy1 = y + 34;
+  g->fillRect(gx0, gy0, gx1 - gx0, gy1 - gy0, panel);
+  g->drawRect(gx0, gy0, gx1 - gx0, gy1 - gy0, line);
+
+  const uint16_t* h = app.hallHist();
+  const uint8_t n = app.histCount();
+  int32_t lo = 4095;
+  int32_t hi = 0;
+  if (n == 0) {
+    lo = 0;
+    hi = 4095;
+  } else {
+    for (uint8_t i = 0; i < n; ++i) {
+      const int32_t s = h[app.histChronoIndex(i)];
+      if (s < lo) {
+        lo = s;
+      }
+      if (s > hi) {
+        hi = s;
+      }
+    }
+  }
+  if (marks) {
+    int32_t mark_lo = rest;
+    int32_t mark_hi = rest;
+    if (marks > 1) {
+      mark_lo -= static_cast<int32_t>(enter);
+      mark_hi += static_cast<int32_t>(enter);
+    }
+    if (mark_lo < lo) {
+      lo = mark_lo;
+    }
+    if (mark_hi > hi) {
+      hi = mark_hi;
+    }
+  }
+  if (bump) {
+    if (static_cast<int32_t>(bump_adc) < lo) {
+      lo = bump_adc;
+    }
+    if (static_cast<int32_t>(bump_adc) > hi) {
+      hi = bump_adc;
+    }
+  }
+  if (lo < 0) {
+    lo = 0;
+  }
+  if (hi > 4095) {
+    hi = 4095;
+  }
+  if (hi - lo < 40) {
+    const int32_t mid = (lo + hi) / 2;
+    lo = mid - 20;
+    hi = mid + 20;
+  }
+  if (lo < 0) {
+    hi -= lo;
+    lo = 0;
+  }
+  if (hi > 4095) {
+    lo -= hi - 4095;
+    hi = 4095;
+  }
+  if (lo < 0) {
+    lo = 0;
+  }
+  if (hi <= lo) {
+    hi = lo + 1;
+  }
+
+  const int plot_h = gy1 - gy0 - 4;
+  const int32_t span = hi - lo;
+  auto yOf = [&](int32_t sample) {
+    if (sample < lo) {
+      sample = lo;
+    }
+    if (sample > hi) {
+      sample = hi;
+    }
+    return gy1 - 2 - static_cast<int>((sample - lo) * plot_h / span);
+  };
+  if (marks > 1 && enter > 0) {
+    g->drawFastHLine(gx0 + 1, yOf(static_cast<int32_t>(rest) - enter),
+                     gx1 - gx0 - 2, move);
+    g->drawFastHLine(gx0 + 1, yOf(static_cast<int32_t>(rest) + enter),
+                     gx1 - gx0 - 2, move);
+  }
+  if (marks) {
+    g->drawFastHLine(gx0 + 1, yOf(rest), gx1 - gx0 - 2, dim);
+  }
+  if (n == 0) {
+    if (bump) {
+      g->drawFastHLine(gx0 + 1, yOf(bump_adc), gx1 - gx0 - 2, held);
+    }
+    return;
+  }
+  const int plot_w = gx1 - gx0 - 3;
+  int px = -1;
+  int py = 0;
+  for (uint8_t i = 0; i < n; ++i) {
+    const int x = gx0 + 1 + (kHistLen - n + i) * plot_w / (kHistLen - 1);
+    const int yy = yOf(h[app.histChronoIndex(i)]);
+    if (px >= 0) {
+      g->drawLine(px, py, x, yy, accent);
+    }
+    px = x;
+    py = yy;
+  }
+  g->fillCircle(px, py, 2, accent);
+  if (bump) {
+    g->drawFastHLine(gx0 + 1, yOf(bump_adc), gx1 - gx0 - 2, held);
+  }
+}
+
 void drawShaftDial(Arduino_GFX* g, int cx, int cy, int r, uint16_t raw, bool ok,
                    uint16_t panel, uint16_t line, uint16_t dim, uint16_t accent,
                    uint16_t fault) {
@@ -433,6 +556,12 @@ void lcdDraw(Arduino_GFX* g) {
       }
     }
     y += 40;
+  }
+
+  if (v.show_hall_graph) {
+    drawHallTrace(g, y, v.hall_marks, v.hall_rest, v.hall_enter, dim, accent,
+                  panel, line, move, v.hall_bump, v.hall_bump_adc, ok);
+    y += 38;
   }
 
   if (v.bridge_graph) {

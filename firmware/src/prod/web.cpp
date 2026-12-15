@@ -184,6 +184,12 @@ void buildState() {
   }
   append(p, end, "]");
 
+  appendf(p, end,
+          ",\"showHall\":%s,\"hallRest\":%u,\"hallEnter\":%u,\"hallMarks\":%u,"
+          "\"hallBump\":%s,\"hallBumpAdc\":%u",
+          v.show_hall_graph ? "true" : "false", v.hall_rest, v.hall_enter,
+          v.hall_marks, v.hall_bump ? "true" : "false", v.hall_bump_adc);
+
   appendf(p, end, ",\"showPace\":%s,\"pacePts\":[",
           v.show_pace_graph ? "true" : "false");
   if (v.show_pace_graph) {
@@ -287,6 +293,8 @@ nav a.on{color:var(--text);font-weight:600}
 .ampstrip .alab{width:46px;font-size:10px;font-weight:700;line-height:11px}
 .ampstrip .asub{font-size:7px;color:var(--dim);font-weight:400}
 .ampstrip svg{flex:1;display:block;background:#14181d}
+.hallg{height:34px;flex:0 0 34px}
+.hallg svg{width:308px;height:34px;display:block;background:var(--panel)}
 .travel{height:32px}
 .trow{display:flex;align-items:center;gap:6px}
 .tend{font-size:9px;color:var(--dim);width:38px}
@@ -406,6 +414,46 @@ function ampStrip(st){
   return `<div class="ampstrip"><div class="alab">${st.amps.toFixed(2)} A<div class="asub">0-2.50</div></div>
     <svg width="${w}" height="${h}"><rect width="${w}" height="${h}" fill="#14181d" stroke="#242a31"/><line x1="0" y1="1" x2="${w}" y2="1" stroke="#e04b43"/>${line}<circle cx="${lx}" cy="${ly}" r="2" fill="#5aa9e6"/></svg></div>`;
 }
+function hallTrace(st){
+  const arr=st.hall||[], w=308, h=34, N=st.histN||40;
+  let lo=4095, hi=0;
+  if(!arr.length){lo=0;hi=4095;}
+  else arr.forEach(v=>{if(v<lo)lo=v;if(v>hi)hi=v;});
+  const rest=st.hallRest||0, ent=st.hallEnter||0;
+  if(st.hallMarks){
+    lo=Math.min(lo, rest-(st.hallMarks>1?ent:0));
+    hi=Math.max(hi, rest+(st.hallMarks>1?ent:0));
+  }
+  if(st.hallBump){
+    lo=Math.min(lo, st.hallBumpAdc||0);
+    hi=Math.max(hi, st.hallBumpAdc||0);
+  }
+  lo=Math.max(0,lo); hi=Math.min(4095,hi);
+  if(hi-lo<40){
+    const mid=(lo+hi)/2; lo=mid-20; hi=mid+20;
+    if(lo<0){hi-=lo;lo=0;}
+    if(hi>4095){lo-=hi-4095;hi=4095;}
+    if(lo<0)lo=0;
+  }
+  if(hi<=lo)hi=lo+1;
+  const Y=v=>(h-2)-((Math.max(lo,Math.min(hi,v))-lo)/(hi-lo))*(h-4);
+  const X=i=>1+(N-arr.length+i)/(N-1)*(w-3);
+  let marks='';
+  if(st.hallMarks>1&&ent){
+    const y1=Y(rest-ent).toFixed(1), y2=Y(rest+ent).toFixed(1);
+    marks+=`<line x1="1" y1="${y1}" x2="${w-1}" y2="${y1}" stroke="#e0a33a"/>`;
+    marks+=`<line x1="1" y1="${y2}" x2="${w-1}" y2="${y2}" stroke="#e0a33a"/>`;
+  }
+  if(st.hallMarks){
+    const yr=Y(rest).toFixed(1);
+    marks+=`<line x1="1" y1="${yr}" x2="${w-1}" y2="${yr}" stroke="#8a939c"/>`;
+  }
+  const pts=arr.map((v,i)=>X(i).toFixed(1)+','+Y(v).toFixed(1)).join(' ');
+  const poly=arr.length>1?`<polyline points="${pts}" fill="none" stroke="#5aa9e6" stroke-width="1.5"/>`:'';
+  const dot=arr.length?`<circle cx="${X(arr.length-1).toFixed(1)}" cy="${Y(arr[arr.length-1]).toFixed(1)}" r="2" fill="#5aa9e6"/>`:'';
+  const held=st.hallBump?`<line x1="1" y1="${Y(st.hallBumpAdc||0).toFixed(1)}" x2="${w-1}" y2="${Y(st.hallBumpAdc||0).toFixed(1)}" stroke="#4caf6d"/>`:'';
+  return `<div class="hallg"><svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">${marks}${poly}${dot}${held}</svg></div>`;
+}
 function spark(arr,color,win){
   if(!arr||!arr.length)return '';
   const n=arr.length, N=win||40, c=color||'#5aa9e6';
@@ -461,6 +509,7 @@ function render(st){
       <div>${side}${amps}</div></div>`;
   }
   let travel='';
+  const hallg=st.showHall?hallTrace(st):'';
   const ampspark=(st.spark===2&&st.hero===3)?ampStrip(st):'';
   if(st.showTravel){
     const kc=st.moving?'move':st.faultKnob?'fault':'';
@@ -517,7 +566,7 @@ function render(st){
     <div class="note">source and docs</div>
   </div></div>`:'';
   S.innerHTML=`<div class="hdr"><div>${st.mode}</div><div class="net"><span class="dot ${st.ap?'ap':''}"></span>${st.net}</div></div>
-    ${hero}${entry}${prog}${pace}${g}${travel}${ampspark}${tiles}${items}${rows}${wifi}${qr}${pin}${ftr}`;
+    ${hero}${hallg}${entry}${prog}${pace}${g}${travel}${ampspark}${tiles}${items}${rows}${wifi}${qr}${pin}${ftr}`;
 }
 async function tick(){
   try{

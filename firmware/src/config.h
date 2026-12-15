@@ -9,8 +9,7 @@
 #endif
 
 // Pin map — LilyGo T-Display-S3 (production). See docs/T-Display-S3_Pinout.md
-// Motor rotation: AS5600. Local I²C on GPIO43/44, or UART bridge — see
-// docs/XIAO_UART_AS5600.md (env tdisplay_s3_prod_uart + xiao_as5600_bridge).
+// Motor rotation: AS5600. Local I²C or UART bridge — docs/XIAO_UART_AS5600.md
 #if defined(AS5600_UART_BRIDGE)
 #include "as5600_link.h"
 #endif
@@ -28,7 +27,6 @@ constexpr uint8_t kCloseButton = 18;      // Dual paralleled rockers, active-low
 constexpr uint8_t kAs5600Sda = 43;
 constexpr uint8_t kAs5600Scl = 44;
 #if defined(AS5600_UART_BRIDGE)
-// Former I²C wires: XIAO D6 TX -> GPIO44 RX (T9). docs/XIAO_UART_AS5600.md
 constexpr uint8_t kAs5600UartRx = 44;
 constexpr uint8_t kAs5600UartTx = 43;
 constexpr uint32_t kAs5600UartBaud = as5600_link::kDefaultBaud;
@@ -98,6 +96,7 @@ constexpr uint32_t kOvercurrentHoldMs = 150;
 
 // --- Safety ---
 constexpr uint32_t kMotionWatchdogMs = 200;
+constexpr uint32_t kNormalMotionWatchdogMs = 250;
 constexpr uint32_t kCalibrationMotionWatchdogMs = 500;
 constexpr uint16_t kMotionMinDuty = 64;  // ~6% of 10-bit max
 constexpr int32_t kMinPositionProgressCounts = 5;

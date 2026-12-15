@@ -297,27 +297,45 @@ void App::composeDiag() {
         copy(view_.hero_sub, sizeof(view_.hero_sub),
              "recapture 2 of 2 - bottle IN");
       } else {
-        snprintf(view_.hero_sub, sizeof(view_.hero_sub),
-                 "%s%sadc %u - last edge %lu ms",
-                 sim_key_on_ ? "SIM - " : "",
-                 cursor_ == 0 ? "pulse - " : "recapture - ",
-                 key_->rawAdc(),
-                 static_cast<unsigned long>(millis() - last_key_edge_ms));
+        copy(view_.hero_sub, sizeof(view_.hero_sub), "logged only - no motion");
       }
-      snprintf(tmp, sizeof(tmp), "%u", key_->absentLevel());
-      snprintf(tmp2, sizeof(tmp2), "%u", key_->presentLevel());
-      row(0, "absent level (calibrated)", tmp);
-      row(1, "present level (calibrated)", tmp2);
-      snprintf(tmp, sizeof(tmp), "%u / %u", key_->enterThreshold(),
-               key_->exitThreshold());
-      row(2, "enter / exit threshold", tmp);
-      row(3, "trigger polarity",
-          store.settings.trigger_absent_opens ? "absent -> OPEN"
-                                              : "present -> OPEN");
-      view_.nrows = 4;
-      snprintf(lv, sizeof(lv), "%u / 4095 - %.2f V", key_->rawAdc(),
-               adcMv(key_->rawAdc()) / 1000.0f);
-      pin("GPIO01 - T23 - ADC1_CH0 - 49E OUT", lv);
+      const uint8_t shown = key_log_n_ > 4 ? 4 : key_log_n_;
+      if (shown == 0) {
+        row(0, "events", "none yet");
+      }
+      for (uint8_t i = 0; i < shown; ++i) {
+        const KeyLogEntry& e =
+            key_log_[(key_log_head_ + kKeyLogLen - 1 - i) % kKeyLogLen];
+        const uint32_t age = millis() - e.ms;
+        char when[12];
+        if (age < 10000) {
+          snprintf(when, sizeof(when), "%lu.%lus",
+                   static_cast<unsigned long>(age / 1000),
+                   static_cast<unsigned long>((age % 1000) / 100));
+        } else if (age < 60000) {
+          snprintf(when, sizeof(when), "%lus",
+                   static_cast<unsigned long>(age / 1000));
+        } else {
+          snprintf(when, sizeof(when), "%lum",
+                   static_cast<unsigned long>(age / 60000));
+        }
+        const bool edge_present = e.state == BottleKeySensor::State::Present;
+        if (e.sim) {
+          snprintf(tmp, sizeof(tmp), "%s SIM %s", when,
+                   edge_present ? "PRESENT" : "ABSENT");
+        } else {
+          snprintf(tmp, sizeof(tmp), "%s %s %u", when,
+                   edge_present ? "PRESENT" : "ABSENT", e.adc);
+        }
+        const bool absent_opens = store.settings.trigger_absent_opens;
+        const bool would_open = absent_opens ? !edge_present : edge_present;
+        row(i, tmp, would_open ? "would OPEN" : "would CLOSE");
+      }
+      const uint8_t base = shown == 0 ? 1 : shown;
+      snprintf(tmp, sizeof(tmp), "%u / %u", key_->absentLevel(),
+               key_->presentLevel());
+      row(base, "absent / present", tmp);
+      view_.nrows = base + 1;
       if (cursor_ == 0) {
         ftr3("TURN action", "PRESS pulse", "HOLD back");
       } else if (key_capture_ == 1) {
@@ -1143,26 +1161,56 @@ void App::composeCal() {
       hdr("bottle key", "9 of 9");
       view_.hero = View::Hero::Action;
       snprintf(view_.hero_big, sizeof(view_.hero_big), "%u", key_->rawAdc());
-      copy(view_.hero_sub, sizeof(view_.hero_sub),
-           key_capture_ == 0 ? "capture 1 of 2 - bottle OUT"
-                             : "capture 2 of 2 - bottle IN");
-      snprintf(view_.hero_right, sizeof(view_.hero_right), "absent %u",
-               key_->absentLevel());
-      snprintf(tmp, sizeof(tmp), "%d counts",
-               static_cast<int>(key_->presentLevel()) -
-                   static_cast<int>(key_->absentLevel()));
-      row(0, "gap between levels", tmp);
-      snprintf(tmp, sizeof(tmp), "%u / %u", key_->enterThreshold(),
-               key_->exitThreshold());
-      row(1, "derived enter / exit", tmp);
+      if (key_capture_ == 0) {
+        copy(view_.hero_sub, sizeof(view_.hero_sub),
+             "capture 1 of 2 - bottle OUT");
+      } else if (key_bump_ready_) {
+        snprintf(view_.hero_sub, sizeof(view_.hero_sub),
+                 "bump %u - PRESS accept", key_bump_level_);
+      } else if (calNote[0]) {
+        copy(view_.hero_sub, sizeof(view_.hero_sub), calNote);
+      } else {
+        copy(view_.hero_sub, sizeof(view_.hero_sub), "hold magnet, then PRESS");
+      }
+      if (key_capture_ > 0 && key_bump_ready_) {
+        snprintf(view_.hero_right, sizeof(view_.hero_right), "bump %u",
+                 key_bump_level_);
+      } else {
+        snprintf(view_.hero_right, sizeof(view_.hero_right), "absent %u",
+                 key_->absentLevel());
+      }
+      if (key_capture_ > 0) {
+        if (key_bump_ready_) {
+          snprintf(tmp, sizeof(tmp), "%u", key_bump_level_);
+          row(0, "latched bump", tmp);
+        } else {
+          row(0, "latched bump", "waiting");
+        }
+      } else {
+        snprintf(tmp, sizeof(tmp), "%d counts",
+                 static_cast<int>(key_->presentLevel()) -
+                     static_cast<int>(key_->absentLevel()));
+        row(0, "gap between levels", tmp);
+      }
+      snprintf(tmp, sizeof(tmp), "+/- %u / %u", key_->enterDeviation(),
+               key_->exitDeviation());
+      row(1, "from rest, enter / exit", tmp);
       row(2, "polarity for this build",
           store.settings.trigger_absent_opens ? "absent -> OPEN"
                                               : "present -> OPEN");
       view_.nrows = 3;
-      view_.show_prog = true;
-      view_.prog[0] = 2;
-      copy(view_.prog_l, sizeof(view_.prog_l), "bottle key");
-      copy(view_.prog_r, sizeof(view_.prog_r), "1 of 1");
+      view_.show_hall_graph = true;
+      view_.hall_rest = key_->absentLevel();
+      view_.hall_enter = key_->enterDeviation();
+      if (key_capture_ > 0) {
+        view_.hall_marks = 1;
+      } else if (store.cal.bottle_key_ok) {
+        view_.hall_marks = 2;
+      }
+      if (key_capture_ > 0 && key_bump_ready_) {
+        view_.hall_bump = true;
+        view_.hall_bump_adc = key_bump_level_;
+      }
       ftr2("PRESS accept", "HOLD cancel");
       break;
 
@@ -1409,8 +1457,9 @@ void App::composeCal() {
         snprintf(tmp, sizeof(tmp), "%lu: mean %.1f SD %.1f", (unsigned long)st.n, st.mean, st.sigma());
         row(i, i == 0 ? "OPEN counts" : "CLOSE counts", tmp);
       }
-      snprintf(tmp, sizeof(tmp), "%ld counts", long(store.settings.as5600_resync_drift_counts));
-      row(2, "active drift limit", tmp);
+      snprintf(tmp, sizeof(tmp), "%ld / %ld counts", long(door.effectiveDriftLimit()),
+               long(door.effectiveTravelCap()));
+      row(2, drift_active_ ? "temp drift / travel" : "drift / travel limits", tmp);
       row(3, "protection", "current, stall, travel, timeout");
       ftr2(drift_ready_ ? "PRESS save baseline" : "PRESS stop", "HOLD cancel");
       break;
@@ -1511,7 +1560,9 @@ void App::composeSet() {
     listItem(4, "Display and knob", "3 values", 1, cursor_ == 4);
     listItem(5, "Network", "5 values", 1, cursor_ == 5);
     listItem(6, "Service and defaults", "5 actions", 0, cursor_ == 6);
-    compactMenu(7);
+    listItem(7, "Review and save", setting_dirty_ ? "unsaved" : "saved",
+             setting_dirty_ ? 2 : 1, cursor_ == 7);
+    compactMenu(8);
     ftr3("TURN scroll", "PRESS open", "HOLD exit");
     return;
   }
@@ -1784,27 +1835,139 @@ void App::composeSet() {
   }
 
   if (screen_ == Screen::SetReview) {
+    const Settings& live = store.settings;
+    const bool profile_changed = live.pwm_max_duty != p.pwm_max_duty ||
+                                 live.move_accel_ms != p.move_accel_ms ||
+                                 live.move_decel_ms != p.move_decel_ms;
+    const bool polarity_changed =
+        live.trigger_absent_opens != p.trigger_absent_opens;
     hdr("review", "save");
     view_.hero = View::Hero::Ok;
     copy(view_.hero_big, sizeof(view_.hero_big), "READY TO SAVE");
-    copy(view_.hero_sub, sizeof(view_.hero_sub),
-         p.networking_disabled != store.settings.networking_disabled
-           ? (p.networking_disabled == 1 ? "Network OFF after save and restart" : "Network ON after save and restart")
-           : "motor idle - current decayed");
-    snprintf(tmp, sizeof(tmp), "%u -> %u", store.settings.pwm_max_duty,
-             p.pwm_max_duty);
-    listItem(0, "Cruise duty", tmp, 2, false);
-    snprintf(tmp, sizeof(tmp), "%lu -> %lu min",
-             static_cast<unsigned long>(store.settings.display_timeout_ms / 60000),
-             static_cast<unsigned long>(p.display_timeout_ms / 60000));
-    listItem(1, "Display timeout", tmp, 1, false);
-    snprintf(tmp, sizeof(tmp), "%lu -> %lu ms",
-             static_cast<unsigned long>(store.settings.switch_debounce_ms),
-             static_cast<unsigned long>(p.switch_debounce_ms));
-    listItem(2, "Switch debounce", tmp, 1, false);
-    listItem(3, "Side effect: both tables -> stale", "", 2, false);
-    view_.nitems = 4;
-    ftr3("PRESS save all", "TURN drop one", "HOLD discard");
+    if (p.networking_disabled != live.networking_disabled) {
+      copy(view_.hero_sub, sizeof(view_.hero_sub),
+           p.networking_disabled == 1 ? "Network OFF after save and restart"
+                                      : "Network ON after save and restart");
+    } else if (polarity_changed) {
+      copy(view_.hero_sub, sizeof(view_.hero_sub),
+           "re-arm from current level, no move");
+    } else {
+      copy(view_.hero_sub, sizeof(view_.hero_sub), "motor idle - current decayed");
+    }
+    uint8_t n = 0;
+    auto add = [&](const char* label, uint8_t pip) {
+      if (n >= 6) return;
+      listItem(n, label, tmp, pip, false);
+      ++n;
+    };
+    if (polarity_changed) {
+      snprintf(tmp, sizeof(tmp), "%s > %s",
+               live.trigger_absent_opens ? "absent" : "present",
+               p.trigger_absent_opens ? "absent" : "present");
+      add("Key polarity", 1);
+    }
+    if (live.pwm_max_duty != p.pwm_max_duty) {
+      snprintf(tmp, sizeof(tmp), "%u > %u", live.pwm_max_duty, p.pwm_max_duty);
+      add("Cruise duty", 2);
+    }
+    if (live.pwm_min_duty != p.pwm_min_duty) {
+      snprintf(tmp, sizeof(tmp), "%u > %u", live.pwm_min_duty, p.pwm_min_duty);
+      add("Minimum moving duty", 1);
+    }
+    if (live.pwm_creep_duty != p.pwm_creep_duty) {
+      snprintf(tmp, sizeof(tmp), "%u > %u", live.pwm_creep_duty, p.pwm_creep_duty);
+      add("Creep duty", 1);
+    }
+    if (live.pwm_jog_duty != p.pwm_jog_duty) {
+      snprintf(tmp, sizeof(tmp), "%u > %u", live.pwm_jog_duty, p.pwm_jog_duty);
+      add("Jog duty", 1);
+    }
+    if (live.move_accel_ms != p.move_accel_ms) {
+      snprintf(tmp, sizeof(tmp), "%lu > %lu ms",
+               static_cast<unsigned long>(live.move_accel_ms),
+               static_cast<unsigned long>(p.move_accel_ms));
+      add("Accelerate", 2);
+    }
+    if (live.move_decel_ms != p.move_decel_ms) {
+      snprintf(tmp, sizeof(tmp), "%lu > %lu ms",
+               static_cast<unsigned long>(live.move_decel_ms),
+               static_cast<unsigned long>(p.move_decel_ms));
+      add("Decelerate", 2);
+    }
+    if (live.display_timeout_ms != p.display_timeout_ms) {
+      snprintf(tmp, sizeof(tmp), "%lu > %lu min",
+               static_cast<unsigned long>(live.display_timeout_ms / 60000),
+               static_cast<unsigned long>(p.display_timeout_ms / 60000));
+      add("Display timeout", 1);
+    }
+    if (live.switch_debounce_ms != p.switch_debounce_ms) {
+      snprintf(tmp, sizeof(tmp), "%lu > %lu ms",
+               static_cast<unsigned long>(live.switch_debounce_ms),
+               static_cast<unsigned long>(p.switch_debounce_ms));
+      add("Switch debounce", 1);
+    }
+    if (live.ec11_hold_min_ms != p.ec11_hold_min_ms) {
+      snprintf(tmp, sizeof(tmp), "%lu > %lu ms",
+               static_cast<unsigned long>(live.ec11_hold_min_ms),
+               static_cast<unsigned long>(p.ec11_hold_min_ms));
+      add("Hold back starts at", 1);
+    }
+    if (live.ec11_hold_max_ms != p.ec11_hold_max_ms) {
+      snprintf(tmp, sizeof(tmp), "%lu > %lu ms",
+               static_cast<unsigned long>(live.ec11_hold_max_ms),
+               static_cast<unsigned long>(p.ec11_hold_max_ms));
+      add("Hold window ends", 1);
+    }
+    if (live.obstruction_inrush_skip_ms != p.obstruction_inrush_skip_ms) {
+      snprintf(tmp, sizeof(tmp), "%lu > %lu ms",
+               static_cast<unsigned long>(live.obstruction_inrush_skip_ms),
+               static_cast<unsigned long>(p.obstruction_inrush_skip_ms));
+      add("Inrush skip", 1);
+    }
+    if (live.snug_amps != p.snug_amps) {
+      snprintf(tmp, sizeof(tmp), "%.2f > %.2f A", live.snug_amps, p.snug_amps);
+      add("Snug current", 1);
+    }
+    if (live.travel_cap_counts != p.travel_cap_counts) {
+      snprintf(tmp, sizeof(tmp), "%ld > %ld",
+               static_cast<long>(live.travel_cap_counts),
+               static_cast<long>(p.travel_cap_counts));
+      add("Travel cap", 1);
+    }
+    if (live.marker_probe_tolerance_counts != p.marker_probe_tolerance_counts) {
+      snprintf(tmp, sizeof(tmp), "%ld > %ld",
+               static_cast<long>(live.marker_probe_tolerance_counts),
+               static_cast<long>(p.marker_probe_tolerance_counts));
+      add("Probe tolerance", 1);
+    }
+    if (live.as5600_resync_drift_counts != p.as5600_resync_drift_counts) {
+      snprintf(tmp, sizeof(tmp), "%ld > %ld",
+               static_cast<long>(live.as5600_resync_drift_counts),
+               static_cast<long>(p.as5600_resync_drift_counts));
+      add("Resync drift", 1);
+    }
+    if (live.wifi_sta_timeout_ms != p.wifi_sta_timeout_ms) {
+      snprintf(tmp, sizeof(tmp), "%lu > %lu ms",
+               static_cast<unsigned long>(live.wifi_sta_timeout_ms),
+               static_cast<unsigned long>(p.wifi_sta_timeout_ms));
+      add("Join timeout", 1);
+    }
+    if (live.networking_disabled != p.networking_disabled) {
+      snprintf(tmp, sizeof(tmp), "%s > %s",
+               live.networking_disabled == 1 ? "OFF" : "ON",
+               p.networking_disabled == 1 ? "OFF" : "ON");
+      add("Networking", 1);
+    }
+    if (profile_changed && n < 6) {
+      copy(tmp, sizeof(tmp), "both tables stale");
+      add("Side effect", 2);
+    }
+    if (n == 0) {
+      copy(tmp, sizeof(tmp), "already saved");
+      add("No staged changes", 1);
+    }
+    view_.nitems = n;
+    ftr2("PRESS save all", "HOLD discard");
     return;
   }
 
